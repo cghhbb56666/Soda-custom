@@ -189,37 +189,72 @@ struct CodaCardsSection: View {
             .playlists.first?.cover
     }
 
-    private func bigCard(title: String, subtitle: String, cover: String?,
+    // 照 Coda FeaturedCard：250×334 竖长卡，封面在上、下沿融进文字区，
+    // 左上角平台名，底部 caption + 标题 + 说明。
+    private func bigCard(title: String, caption: String, detail: String,
+                         platformName: String, cover: String?,
                          busy: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             ZStack(alignment: .bottomLeading) {
-                if let cover, let url = URL(string: cover) {
-                    CoverImage(cover: cover)
-                        .frame(width: 150, height: 150)
-                        .clipped()
-                } else {
-                    LinearGradient(colors: [sodaColor, sodaColor.opacity(0.55)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                        .frame(width: 150, height: 150)
+                ZStack(alignment: .top) {
+                    sodaColor
+                    if let cover, !cover.isEmpty {
+                        CoverImage(cover: cover)
+                            .frame(width: 125, height: 125)
+                            .clipped().blur(radius: 10, opaque: true)
+                            .scaleEffect(x: 2.3, y: -2.3)
+                            .frame(width: 250, height: 250)
+                            .offset(y: 165)
+                        CoverImage(cover: cover)
+                            .frame(width: 250, height: 250)
+                            .clipped()
+                            .mask {
+                                LinearGradient(stops: [
+                                    .init(color: .black, location: 0),
+                                    .init(color: .black, location: 0.78),
+                                    .init(color: .clear, location: 1)],
+                                    startPoint: .top, endPoint: .bottom)
+                            }
+                    }
+                    LinearGradient(stops: [
+                        .init(color: .clear, location: 0.55),
+                        .init(color: .black.opacity(0.42), location: 1)],
+                        startPoint: .top, endPoint: .bottom)
                 }
-                LinearGradient(colors: [.clear, .black.opacity(0.55)],
-                               startPoint: .center, endPoint: .bottom)
-                    .frame(width: 150, height: 150)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline).foregroundStyle(.white).lineLimit(1)
-                    Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(1)
+                .frame(width: 250, height: 334, alignment: .top)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(caption).font(.system(size: 13)).opacity(0.9).lineLimit(1)
+                    Text(title).font(.system(size: 17, weight: .semibold)).lineLimit(1)
+                    Text(detail).font(.system(size: 14)).opacity(0.95).lineLimit(1)
                 }
-                .padding(SodaSpacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, SodaSpacing.lg)
+                .padding(.bottom, SodaSpacing.lg)
                 if busy {
                     ProgressView().tint(.white)
-                        .frame(width: 150, height: 150)
+                        .frame(width: 250, height: 334)
                         .background(.black.opacity(0.25))
                 }
             }
-            .frame(width: 150, height: 150)
-            .clipShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
-            .contentShape(Rectangle())
+            .overlay(alignment: .topLeading) {
+                HStack(spacing: 6) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 14, weight: .bold))
+                    Text(platformName)
+                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                }
+                .shadow(color: .black.opacity(0.45), radius: 4)
+                .padding(.top, 17).padding(.leading, SodaSpacing.lg)
+            }
+            .foregroundStyle(.white)
+            .frame(width: 250, height: 334)
+            .clipShape(RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+            }
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 5)
+            .contentShape(RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous))
         }
         .buttonStyle(.plain)
     }
@@ -233,7 +268,8 @@ struct CodaCardsSection: View {
     }
 
     private func roamingCard(_ platform: SodaPluginRegistry.Platform) -> some View {
-        bigCard(title: roamingTitle(platform), subtitle: platform.name,
+        bigCard(title: roamingTitle(platform), caption: "连续推荐",
+                detail: "点开直接播", platformName: platform.shortName,
                 cover: cardCover(platform.id),
                 busy: busyCard == "roam-\(platform.id)") {
             guard busyCard == nil else { return }
@@ -251,7 +287,8 @@ struct CodaCardsSection: View {
     }
 
     private func dailyCard(_ platform: SodaPluginRegistry.Platform) -> some View {
-        bigCard(title: "每日推荐", subtitle: platform.name,
+        bigCard(title: "每日推荐", caption: "每天更新",
+                detail: "进列表挑歌", platformName: platform.shortName,
                 cover: cardCover(platform.id),
                 busy: busyCard == "daily-\(platform.id)") {
             guard busyCard == nil else { return }
