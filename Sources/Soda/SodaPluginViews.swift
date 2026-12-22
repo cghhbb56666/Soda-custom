@@ -699,6 +699,7 @@ struct SodaPluginLoginSheet: View {
     @State private var code = ""
     @State private var busy = false
     @State private var pollTask: Task<Void, Never>?
+    @State private var qrChannelID: String?
 
     private var live: SodaPluginRegistry.Platform {
         registry.platform(id: platform.id) ?? platform
@@ -721,6 +722,19 @@ struct SodaPluginLoginSheet: View {
                                 .frame(maxWidth: .infinity)
                         }
                         Text(status).font(.subheadline).foregroundStyle(.secondary)
+                        // 多个扫码渠道时能切换（咪咕有 TV 渠道，用 App 扫会失败）。
+                        let channels = registry.qrChannels(live)
+                        if channels.count > 1 {
+                            Picker("扫码方式", selection: Binding(
+                                get: { qrChannelID
+                                    ?? registry.defaultQRChannel(live)?.id
+                                    ?? channels[0].id },
+                                set: { qrChannelID = $0; startQR() })) {
+                                ForEach(channels) { channel in
+                                    Text(channel.name).tag(channel.id)
+                                }
+                            }
+                        }
                         if registry.hasAuth(live, "createQr") {
                             Button(qr == nil ? "扫码登录" : "刷新二维码") { startQR() }
                                 .disabled(busy)
@@ -818,7 +832,7 @@ struct SodaPluginLoginSheet: View {
         busy = true; status = "正在生成二维码…"
         Task {
             do {
-                let created = try await registry.createQR(live)
+                let created = try await registry.createQR(live, channelID: qrChannelID)
                 qr = created; status = created.prompt; busy = false
                 pollTask = Task {
                     while !Task.isCancelled {

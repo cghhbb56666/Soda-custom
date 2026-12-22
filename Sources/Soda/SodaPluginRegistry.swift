@@ -34,6 +34,11 @@ final class SodaPluginRegistry: ObservableObject {
     private var loginMarkers: [String: SodaPluginLoginMarker] = [:]
     private var loadTask: Task<Void, Never>?
     private var shelvesCache: [String: (Date, [HomeShelf])] = [:]
+    /// 已交回插件的登录凭证指纹（platformID -> 指纹）。
+    /// 插件登录成功只返回凭证、自己不保存会话（汽水实测：验证码登录
+    /// 成功后漫游仍拉不到歌），宿主必须再调 restoreSession 把凭证
+    /// 交回去，插件里才算已登录（同 Coda 的 pushSession）。
+    private var pushedSessions: [String: String] = [:]
 
     private var disabledIDs: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: "soda.plugin.disabled") ?? []) }
@@ -106,6 +111,8 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     private func startRuntime(_ manifest: PluginManifest) async {
+        // 插件进程重启后会话没了，凭证要重新交回去。
+        pushedSessions.removeAll()
         let runtime = PluginRuntime(
             manifest: manifest,
             directory: PluginDirectories.package(manifest.id),
@@ -206,10 +213,7 @@ final class SodaPluginRegistry: ObservableObject {
             guard let account = account(for: platform.id),
                   let runtime = runtime(for: platform) else { continue }
             let creds = JSONValue.object(account.credentials.mapValues { .string($0) })
-            if hasAuth(platform, "restoreSession") {
-                _ = try? await runtime.invoke(source: platform.id, capability: "auth@1",
-                                              member: "restoreSession", [creds])
-            }
+            await pushSessionIfNeeded(platform)
             if hasAuth(platform, "getProfile"),
                let value = try? await runtime.invoke(source: platform.id, capability: "auth@1",
                                                      member: "getProfile", [creds]),
@@ -229,7 +233,22 @@ final class SodaPluginRegistry: ObservableObject {
                                         member: member, arguments, timeout: timeout)
     }
 
-    private func confirmLogin(_ platform: Platform, _ value: JSONValue) throws {
+    /// 把已保存的登录凭证交回插件（restoreSession），每份凭证只交一次。
+    func pushSessionIfNeeded(_ platform: Platform) async {
+        guard let account = account(for: platform.id),
+              hasAuth(platform, "restoreSession"),
+              let runtime = runtime(for: platform) else { return }
+        let fingerprint = account.credentials.keys.sorted()
+            .map { "\($0)=\(account.credentials[$0] ?? "")" }.joined(separator: "&")
+        guard pushedSessions[platform.id] != fingerprint else { return }
+        let creds = JSONValue.object(account.credentials.mapValues { .string($0) })
+        if (try? await runtime.invoke(source: platform.id, capability: "auth@1",
+                                      member: "restoreSession", [creds])) != nil {
+            pushedSessions[platform.id] = fingerprint
+        }
+    }
+
+    private func confirmLogin(_ platform: Platform, _ value: JSONValue) async throws {
         var credentials: [String: String] = [:]
         for (key, item) in value["credentials"]?.object ?? [:] {
             if let text = item.string { credentials[key] = text }
@@ -242,15 +261,40 @@ final class SodaPluginRegistry: ObservableObject {
                                 ?? credentials["nickname"] ?? platform.name),
                     for: platform.id)
         shelvesCache.removeAll()
+        // 登录刚成功也要立刻交回凭证，不然插件里还是未登录，
+        // 漫游/每日拉不到歌（汽水验证码登录实测）。
+        await pushSessionIfNeeded(platform)
     }
 
     struct QRCode { var key: String; var image: UIImage?; var prompt: String }
 
-    func createQR(_ platform: Platform) async throws -> QRCode {
-        let channels = registration(for: platform)?.value("auth@1", "qrChannels")?.array ?? []
-        let channelID = channels.first?["id"]?.string
+    struct QRChannel: Identifiable {
+        let id: String; let name: String; let prompt: String?
+    }
+    func qrChannels(_ platform: Platform) -> [QRChannel] {
+        (registration(for: platform)?.value("auth@1", "qrChannels")?.array ?? [])
+            .compactMap { item in
+                guard let id = item["id"]?.string else { return nil }
+                return QRChannel(id: id,
+                                 name: item["name"]?.string ?? id,
+                                 prompt: item["prompt"]?.string)
+            }
+    }
+    /// 默认扫码渠道：避开 TV/电视渠道——咪咕默认拿第一个渠道是 TV 的，
+    /// 用咪咕 App 扫了显示「tv 失败」（2026-12-22 实测）。
+    func defaultQRChannel(_ platform: Platform) -> QRChannel? {
+        let channels = qrChannels(platform)
+        return channels.first {
+            let text = ($0.id + $0.name + ($0.prompt ?? "")).lowercased()
+            return !text.contains("tv") && !text.contains("电视")
+        } ?? channels.first
+    }
+
+    func createQR(_ platform: Platform, channelID: String? = nil) async throws -> QRCode {
+        let channel = qrChannels(platform).first { $0.id == channelID }
+            ?? defaultQRChannel(platform)
         let value = try await callAuth(platform, "createQr",
-                                       channelID.map { [.string($0)] } ?? [])
+                                       channel.map { [.string($0.id)] } ?? [])
         guard let key = value["key"]?.string else {
             throw PluginError.host("script", "插件没有返回扫码 key")
         }
@@ -263,7 +307,7 @@ final class SodaPluginRegistry: ObservableObject {
         }
         return QRCode(key: key, image: image,
                       prompt: value["prompt"]?.string
-                        ?? channels.first?["prompt"]?.string
+                        ?? channel?.prompt
                         ?? "用\(platform.name) App 扫码并确认登录")
     }
 
@@ -275,7 +319,7 @@ final class SodaPluginRegistry: ObservableObject {
         case "scanned": return .scanned
         case "expired": return .expired
         case "error": return .error(value["message"]?.string ?? "登录失败")
-        case "confirmed": try confirmLogin(platform, value); return .confirmed
+        case "confirmed": try await confirmLogin(platform, value); return .confirmed
         default: return .waiting
         }
     }
@@ -296,7 +340,7 @@ final class SodaPluginRegistry: ObservableObject {
     func webLogin(_ platform: Platform) async throws {
         try await withMarker(platform) {
             let value = try await callAuth(platform, "webLogin", [.object([:])], timeout: 600)
-            try confirmLogin(platform, value)
+            try await confirmLogin(platform, value)
         }
     }
     func sendSMSCode(_ platform: Platform, phone: String) async throws {
@@ -312,11 +356,12 @@ final class SodaPluginRegistry: ObservableObject {
             let value = try await callAuth(platform, "smsLogin",
                 [.object(["phone": .string(phone), "countryCode": .string("86"),
                           "code": .string(code)])], timeout: 600)
-            try confirmLogin(platform, value)
+            try await confirmLogin(platform, value)
         }
     }
     func logout(_ platform: Platform) async {
         if hasAuth(platform, "logout") { _ = try? await callAuth(platform, "logout") }
+        pushedSessions[platform.id] = nil
         clearAccount(for: platform.id)
         shelvesCache.removeAll()
         rebuild()
@@ -480,6 +525,9 @@ final class SodaPluginRegistry: ObservableObject {
     /// 每日推荐另有 getDailySongs——成员不对就拉不到歌（build156 实测）。
     func recommendationSongs(platformID: String, member: String) async -> [Song] {
         await ensureReady()
+        if let platform = platform(id: platformID) {
+            await pushSessionIfNeeded(platform)
+        }
         guard let platform = platform(id: platformID), platform.enabled,
               registration(for: platform)?.has("recommendations@1", member) == true,
               let runtime = runtime(for: platform),
@@ -508,6 +556,7 @@ final class SodaPluginRegistry: ObservableObject {
         var shelves: [HomeShelf] = []
         for platform in platforms where platform.enabled && !platform.isAudioSourceOnly
             && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
+            await pushSessionIfNeeded(platform)
             var mine: [HomeShelf] = []
             if let registration = registration(for: platform),
                registration.has("coda.home@1", "getHomeFeed"),
@@ -563,6 +612,9 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     func playlistSongs(_ playlist: HomePlaylist) async -> [Song] {
+        if let platform = platform(id: playlist.platformID) {
+            await pushSessionIfNeeded(platform)
+        }
         guard let platform = platform(id: playlist.platformID),
               registration(for: platform)?.has("catalog@1", "getPlaylistDetail") == true,
               let runtime = runtime(for: platform),
@@ -630,6 +682,47 @@ final class SodaPluginRegistry: ObservableObject {
             if result.count >= target || fetched >= 10 { return }
             fetched += 1
             let songs = await playlistSongs(playlist)
+            Self.collectNonEnglish(songs, into: &result, seen: &seen, target: target)
+        }
+        if result.count >= target { return }
+        // 首页栏目补不到（Apple 每日实测只剩 1 首）再走推荐歌单集合，
+        // 还不够就用自己喜欢/最近播放里的中文歌兜底，不能只剩一首。
+        guard let platform = platform(id: platformID),
+              let runtime = runtime(for: platform) else { return }
+        await pushSessionIfNeeded(platform)
+        if registration(for: platform)?.has("recommendations@1",
+                                            "getRecommendedCollections") == true,
+           let value = try? await runtime.invoke(
+            source: platform.id, capability: "recommendations@1",
+            member: "getRecommendedCollections", [.number(20)]),
+           let items = value.array {
+            let playlists = items.compactMap { item -> HomePlaylist? in
+                let name = item["title"]?.string ?? item["name"]?.string ?? ""
+                guard !name.isEmpty else { return nil }
+                return HomePlaylist(platformID: platformID, title: name,
+                                    cover: item["coverUrl"]?.string, item: item)
+            }
+            for playlist in Self.chinesePlaylistsFirst(playlists) {
+                if result.count >= target || fetched >= 20 { break }
+                fetched += 1
+                let songs = await playlistSongs(playlist)
+                Self.collectNonEnglish(songs, into: &result,
+                                       seen: &seen, target: target)
+            }
+        }
+        for member in ["getLikedSongs", "getRecentSongs"] {
+            if result.count >= target { return }
+            guard registration(for: platform)?.has("library@1", member) == true,
+                  let value = try? await runtime.invoke(
+                    source: platform.id, capability: "library@1",
+                    member: member, []),
+                  let items = value.array ?? value["songs"]?.array
+                    ?? value["items"]?.array
+            else { continue }
+            // 最近播放可能是 {song, playedAt} 包装，拆一层。
+            let songs = items.compactMap {
+                Self.pluginSong($0["song"] ?? $0, platformID: platformID)
+            }
             Self.collectNonEnglish(songs, into: &result, seen: &seen, target: target)
         }
     }
