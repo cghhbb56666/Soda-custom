@@ -31,7 +31,6 @@ struct SodaHomeView: View {
                     SodaPageHeader(eyebrow: "Soda 5.0", title: "Soda",
                                    subtitle: "发现、场景、画像、记忆和工坊，都在这里。")
                     SodaHomeDynamicStrip()
-                    CodaCardsSection()
                     discoverySection
                     sceneSection
                     profileSection

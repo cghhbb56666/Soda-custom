@@ -22,6 +22,9 @@ final class SodaPluginRegistry: ObservableObject {
         var runtimeReady: Bool
         var runtimeError: String?
         var nickname: String?
+        /// 只做播放解析的音源插件（如映匣）：不进首页卡片、不用登录，
+        /// 平台/原生取流失败时兜底解析。
+        var isAudioSourceOnly: Bool = false
     }
 
     @Published private(set) var platforms: [Platform] = []
@@ -88,7 +91,11 @@ final class SodaPluginRegistry: ObservableObject {
                     enabled: !disabledIDs.contains(source.id),
                     runtimeReady: runtimes[manifest.id]?.sourceRegistrations[source.id] != nil,
                     runtimeError: nil,
-                    nickname: account(for: source.id)?.nickname)
+                    nickname: account(for: source.id)?.nickname,
+                    isAudioSourceOnly: !source.requires.isEmpty
+                        && source.requires.allSatisfy {
+                            ["playback.audio@1", "lyrics@1", "covers@1"].contains($0)
+                        })
             }
         }
         // Coda 首页顺序：网易/QQ/酷狗/汽水/波点/酷我/咪咕/Apple，其余按名。
@@ -293,8 +300,12 @@ final class SodaPluginRegistry: ObservableObject {
         }
     }
     func sendSMSCode(_ platform: Platform, phone: String) async throws {
-        _ = try await callAuth(platform, "sendSmsCode",
-            [.object(["phone": .string(phone), "countryCode": .string("86")])], timeout: 600)
+        // 同 smsLogin：发码时平台可能先弹滑块/图形验证，必须在登录语境里，
+        // 登录页才会把验证网页呈现出来；不标记就会被登录 sheet 吞掉、一直失败。
+        try await withMarker(platform) {
+            _ = try await callAuth(platform, "sendSmsCode",
+                [.object(["phone": .string(phone), "countryCode": .string("86")])], timeout: 600)
+        }
     }
     func smsLogin(_ platform: Platform, phone: String, code: String) async throws {
         try await withMarker(platform) {
@@ -392,6 +403,65 @@ final class SodaPluginRegistry: ObservableObject {
         return (url, token)
     }
 
+    /// 音源插件兜底：平台插件和 Soda 原生线都拿不到流时，
+    /// 把歌曲交给只做解析的音源插件（如映匣），最高档优先。
+    func audioSourceURL(for song: Song) async -> (URL, String)? {
+        await ensureReady()
+        let rawID: String
+        if let (platformID, item) = Self.pluginItems[song.id] {
+            _ = platformID
+            rawID = item["id"]?.string ?? ""
+        } else {
+            rawID = song.handle.hasPrefix("plugin:")
+                ? String(song.handle.split(separator: ":").last ?? "")
+                : song.handle
+        }
+        let item = JSONValue.object([
+            "id": .string(rawID),
+            "title": .string(song.name),
+            "artists": .array(song.artist
+                .components(separatedBy: " / ")
+                .filter { !$0.isEmpty }
+                .map { .object(["name": .string($0)]) }),
+            "album": .object(["name": .string(song.album)]),
+            "coverUrl": .string(song.cover ?? ""),
+            "durationMs": .number(Double(song.durationMS)),
+            "platform": .string(song.platform.rawValue),
+            "data": .object([
+                "platform": .string(song.platform.rawValue),
+                "songId": .string(rawID),
+            ]),
+        ])
+        for platform in platforms where platform.enabled && platform.isAudioSourceOnly {
+            guard registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
+                  let runtime = runtime(for: platform) else { continue }
+            let declared = (registration(for: platform)?
+                .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
+            let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
+                         "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
+            let level = order.first { declared.contains($0) } ?? "lossless"
+            guard let value = try? await runtime.invoke(
+                source: platform.id, capability: "playback.audio@1",
+                member: "getAudioSource", [item, .string(level)], timeout: 30)
+            else { continue }
+            let text = value["url"]?.string ?? value["address"]?.string
+                ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
+            guard let text, let url = URL(string: text),
+                  url.scheme?.hasPrefix("http") == true else { continue }
+            let returned = value["quality"]?.string ?? level
+            let token: String
+            switch returned {
+            case "master", "atmos_plus", "atmos": token = "master"
+            case "hires", "flac24bit": token = "flac24bit"
+            case "lossless", "flac", "exhigh": token = "flac"
+            case "high", "320k", "higher": token = "320k"
+            default: token = "128k"
+            }
+            return (url, token)
+        }
+        return nil
+    }
+
     // MARK: 首页栏目 / 漫游 / 每日（coda.home@1 + recommendations@1）
 
     struct HomePlaylist: Identifiable {
@@ -424,7 +494,7 @@ final class SodaPluginRegistry: ObservableObject {
             return cached.1
         }
         var shelves: [HomeShelf] = []
-        for platform in platforms where platform.enabled
+        for platform in platforms where platform.enabled && !platform.isAudioSourceOnly
             && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
             var mine: [HomeShelf] = []
             if let registration = registration(for: platform),

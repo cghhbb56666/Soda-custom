@@ -666,9 +666,10 @@ struct NativeSourceProvider {
            let negative = await NativeSourceCache.shared.negative(for: cacheKey) {
             throw Self.miss(negative, kind: .notFound)
         }
-        return try await ResolveGate.shared.run(
-            key: cacheKey + (fresh ? "|fresh" : "")
-        ) {
+        do {
+            return try await ResolveGate.shared.run(
+                key: cacheKey + (fresh ? "|fresh" : "")
+            ) {
             do {
                 let stream = try await Self.withBudget {
                     try await Self.resolveURL(line: target.line, id: target.id, token: token, mediaMid: target.mediaMid, numericID: target.numericID, contentID: target.contentID, name: song.name, artist: song.artist, durationMS: song.durationMS, imported: song.platform == .spotify || song.platform == .youtube)
@@ -693,6 +694,15 @@ struct NativeSourceProvider {
                 }
                 throw error
             }
+            }
+        } catch {
+            // 平台插件 + Soda 原生线都拿不到：音源插件（如映匣）兜底解析，
+            // 还拿不到才把原来的失败抛出去。
+            if let source = await SodaPluginRegistry.shared.audioSourceURL(for: song) {
+                return ResolvedStream(url: source.0, source: "audio-source-plugin",
+                                      actualToken: source.1)
+            }
+            throw error
         }
     }
 

@@ -6,6 +6,84 @@ import UniformTypeIdentifiers
 // 汽水听歌模式只留 6 个居中；下面栏目（各平台首页货架）不删，
 // Soda 原有栏目保留在卡片页下方。
 
+/// 底部「漫游」页 = Coda 推荐那页：精选卡片 + 汽水模式 + 下面栏目，
+/// 顶部直接放平台登录入口，不用再去「我的」里翻。
+struct CodaRecommendView: View {
+    @ObservedObject private var registry = SodaPluginRegistry.shared
+    @State private var loginPlatform: SodaPluginRegistry.Platform?
+
+    private var platformPlugins: [SodaPluginRegistry.Platform] {
+        registry.platforms.filter { !$0.isAudioSourceOnly }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
+                    SodaPageHeader(eyebrow: "推荐", title: "漫游",
+                                   subtitle: "点漫游直接播，每日推荐进列表挑。")
+                    loginSection
+                    CodaCardsSection()
+                    Color.clear.frame(height: 96)
+                }
+                .padding(.horizontal, SodaLayout.inset)
+                .padding(.top, SodaSpacing.sm)
+            }
+            .themeBackground()
+            .navigationTitle("漫游")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .onAppear { registry.loadIfNeeded() }
+        .sheet(item: $loginPlatform) { platform in
+            SodaPluginLoginSheet(platform: platform)
+        }
+    }
+
+    private var loginSection: some View {
+        VStack(alignment: .leading, spacing: SodaSpacing.md) {
+            SodaSectionHeader(title: "平台登录",
+                              subtitle: platformPlugins.isEmpty
+                                ? "先装平台插件，装好这里就能登录"
+                                : "点平台登录，登好卡片和栏目才拉得到歌")
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: SodaSpacing.sm) {
+                    ForEach(platformPlugins) { platform in
+                        Button { loginPlatform = platform } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: platform.nickname == nil
+                                      ? "person.crop.circle.badge.plus"
+                                      : "checkmark.circle.fill")
+                                Text(platform.nickname == nil
+                                     ? "\(platform.shortName)登录"
+                                     : "\(platform.shortName)已登录")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .padding(.horizontal, SodaSpacing.md)
+                            .padding(.vertical, SodaSpacing.sm)
+                            .background(Color.primary.opacity(0.05),
+                                        in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    NavigationLink { SodaPluginPage() } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "puzzlepiece.extension.fill")
+                            Text("插件管理").font(.subheadline.weight(.medium))
+                        }
+                        .padding(.horizontal, SodaSpacing.md)
+                        .padding(.vertical, SodaSpacing.sm)
+                        .background(sodaColor.opacity(0.14), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
 struct CodaCardsSection: View {
     @EnvironmentObject var player: Player
     @ObservedObject private var registry = SodaPluginRegistry.shared
@@ -20,7 +98,7 @@ struct CodaCardsSection: View {
     }
 
     private var enabled: [SodaPluginRegistry.Platform] {
-        registry.platforms.filter(\.enabled)
+        registry.platforms.filter { $0.enabled && !$0.isAudioSourceOnly }
     }
     private var hasQishui: Bool { enabled.contains { $0.id == "qishui" } }
 
@@ -405,11 +483,11 @@ struct SodaPluginPage: View {
 
     var body: some View {
         List {
-            Section("已安装平台") {
-                if registry.platforms.isEmpty {
+            Section("已安装平台插件") {
+                if registry.platforms.filter({ !$0.isAudioSourceOnly }).isEmpty {
                     Text("还没装平台插件，从下面插件源装").foregroundStyle(.secondary)
                 }
-                ForEach(registry.platforms) { platform in
+                ForEach(registry.platforms.filter { !$0.isAudioSourceOnly }) { platform in
                     HStack(spacing: SodaSpacing.md) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(platform.name).font(.headline)
@@ -427,6 +505,32 @@ struct SodaPluginPage: View {
                             loginPlatform = platform
                         }
                         .buttonStyle(.bordered)
+                    }
+                    .swipeActions {
+                        Button("卸载", role: .destructive) {
+                            registry.uninstall(pluginID: platform.pluginID)
+                        }
+                    }
+                }
+            }
+            Section("音源插件（只解析播放，不用登录）") {
+                if registry.platforms.filter(\.isAudioSourceOnly).isEmpty {
+                    Text("还没装音源插件，从下面插件源装（如映匣）").foregroundStyle(.secondary)
+                }
+                ForEach(registry.platforms.filter(\.isAudioSourceOnly)) { platform in
+                    HStack(spacing: SodaSpacing.md) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(platform.name).font(.headline)
+                            Text(platform.runtimeReady
+                                 ? "已启用：平台/原生拿不到流时兜底解析"
+                                 : (platform.runtimeError ?? "插件启动中…"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { platform.enabled },
+                            set: { registry.setEnabled($0, platformID: platform.id) }))
+                            .labelsHidden()
                     }
                     .swipeActions {
                         Button("卸载", role: .destructive) {
@@ -455,7 +559,7 @@ struct SodaPluginPage: View {
                 Section { Text(status).font(.subheadline) }
             }
         }
-        .navigationTitle("平台插件")
+        .navigationTitle("插件 / 登录")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { registry.loadIfNeeded() }
         .sheet(isPresented: $showFilePicker) {
@@ -465,7 +569,7 @@ struct SodaPluginPage: View {
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     let name = try registry.installPackage(data: Data(contentsOf: url))
-                    status = "已安装：\(name)，平台和登录入口已出现"
+                    status = "已安装：\(name)"
                 } catch {
                     status = "安装失败：\(error.localizedDescription)"
                 }
@@ -486,7 +590,7 @@ struct SodaPluginPage: View {
         Task {
             do {
                 let name = try await SodaPluginStore.install(from: url)
-                status = "已安装：\(name)，平台和登录入口已出现"
+                status = "已安装：\(name)"
             } catch {
                 status = "安装失败：\(error.localizedDescription)"
             }
@@ -576,7 +680,7 @@ struct SodaPluginSourcePage: View {
             do {
                 let name = try await SodaPluginStore.install(
                     from: url, expectedSHA256: entry.sha256)
-                status = "已安装：\(name)，回上一页登录"
+                status = "已安装：\(name)，平台插件回上一页登录，音源插件装好就能兜底"
             } catch {
                 status = "安装失败：\(error.localizedDescription)"
             }
@@ -589,6 +693,7 @@ struct SodaPluginSourcePage: View {
 struct SodaPluginLoginSheet: View {
     let platform: SodaPluginRegistry.Platform
     @ObservedObject private var registry = SodaPluginRegistry.shared
+    @ObservedObject private var pluginInterface = PluginInterface.shared
     @Environment(\.dismiss) private var dismiss
     @State private var qr: SodaPluginRegistry.QRCode?
     @State private var status = "正在准备登录…"
@@ -691,6 +796,21 @@ struct SodaPluginLoginSheet: View {
             .onDisappear {
                 pollTask?.cancel()
                 if let qr { registry.cancelQR(live, key: qr.key) }
+            }
+            // 发验证码/验证码登录时平台弹的验证网页、网页登录页，
+            // 必须由登录页自己呈现，根层 sheet 弹不过来。
+            .sheet(item: Binding(
+                get: { pluginInterface.webSession.flatMap { $0.isOverSignIn ? $0 : nil } },
+                set: { if $0 == nil, pluginInterface.webSession?.isOverSignIn == true {
+                    pluginInterface.webSession?.cancel() } })) { session in
+                PluginWebSessionView(session: session)
+                    .interactiveDismissDisabled()
+            }
+            .sheet(item: Binding(
+                get: { pluginInterface.page },
+                set: { if $0 == nil { pluginInterface.page?.dismiss() } })) { page in
+                PluginWebPageView(page: page)
+                    .interactiveDismissDisabled()
             }
         }
     }

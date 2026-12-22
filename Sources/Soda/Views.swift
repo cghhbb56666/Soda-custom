@@ -24,6 +24,7 @@ struct ContentView: View {
     @State private var showOnboarding = false
     var body: some View {
         tabInterface
+        .modifier(PluginInterfaceHost())
         .background { ThemeBackground() }
         .toolbarBackground(themeStore.palette.background, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
@@ -97,8 +98,8 @@ struct ContentView: View {
     private var tabInterface: some View {
         if #available(iOS 26.0, *) {
             TabView(selection: $selectedTab) {
-                Tab("搜索", systemImage: "magnifyingglass", value: 0) { offlineAware { SearchView() }.adaptiveContent() }
-                Tab("漫游", systemImage: "dot.radiowaves.left.and.right", value: 1) { offlineAware { RoamView(onSearch: { selectedTab = 0 }, onLibrary: { selectedTab = 3 }) }.adaptiveContent() }
+                Tab("漫游", systemImage: "dot.radiowaves.left.and.right", value: 0) { offlineAware { CodaRecommendView() }.adaptiveContent() }
+                Tab("搜索", systemImage: "magnifyingglass", value: 1) { offlineAware { SearchView() }.adaptiveContent() }
                 Tab("Soda", systemImage: "music.note", value: 2) { SodaHomeView().adaptiveContent() }
                 Tab("资料库", systemImage: "music.note.list", value: 3) { LibraryView().adaptiveContent() }
                 Tab("我的", systemImage: "person.crop.circle", value: 4) { SettingsView().adaptiveContent() }
@@ -106,8 +107,8 @@ struct ContentView: View {
             .tabBarMinimizeBehavior(.onScrollDown)
         } else {
             TabView(selection: $selectedTab) {
-                offlineAware { SearchView() }.adaptiveContent().tabItem { Label("搜索", systemImage: "magnifyingglass") }.tag(0)
-                offlineAware { RoamView(onSearch: { selectedTab = 0 }, onLibrary: { selectedTab = 3 }) }.adaptiveContent().tabItem { Label("漫游", systemImage: "dot.radiowaves.left.and.right") }.tag(1)
+                offlineAware { CodaRecommendView() }.adaptiveContent().tabItem { Label("漫游", systemImage: "dot.radiowaves.left.and.right") }.tag(0)
+                offlineAware { SearchView() }.adaptiveContent().tabItem { Label("搜索", systemImage: "magnifyingglass") }.tag(1)
                 SodaHomeView().adaptiveContent().tabItem { Label("Soda", systemImage: "music.note") }.tag(2)
                 LibraryView().adaptiveContent().tabItem { Label("资料库", systemImage: "music.note.list") }.tag(3)
                 SettingsView().adaptiveContent().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(4)

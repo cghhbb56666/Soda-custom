@@ -201,7 +201,7 @@ struct SettingsView: View {
             Form {
                 Section {
                     NavigationLink { SodaPluginPage() } label: {
-                        sectionLabel("平台插件", "puzzlepiece.extension.fill")
+                        sectionLabel("插件 / 登录（平台+音源）", "puzzlepiece.extension.fill")
                     }
                 }
                 .themeCardRow()
