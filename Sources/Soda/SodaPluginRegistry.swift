@@ -574,19 +574,44 @@ final class SodaPluginRegistry: ObservableObject {
         return items.compactMap { Self.pluginSong($0, platformID: playlist.platformID) }
     }
 
+
+    /// 屏蔽英文歌（用户 2026-12-22 要求）：歌名+歌手没有中日韩文字、
+    /// 且歌名含英文字母的，不进漫游/每日列表。全被滤掉时退回原列表，
+    /// 免得卡片点了没反应。
+    static func noEnglishSongs(_ songs: [Song]) -> [Song] {
+        let kept = songs.filter { song in
+            let text = song.name + song.artist
+            let hasCJK = text.unicodeScalars.contains {
+                (0x4E00...0x9FFF).contains(Int($0.value))
+                    || (0x3040...0x30FF).contains(Int($0.value))
+                    || (0xAC00...0xD7AF).contains(Int($0.value))
+            }
+            if hasCJK { return true }
+            return !song.name.unicodeScalars.contains {
+                (65...90).contains(Int($0.value)) || (97...122).contains(Int($0.value))
+            }
+        }
+        return kept.isEmpty ? songs : kept
+    }
+
     /// 漫游：点开直放。推荐流优先，其次首页栏目歌曲/歌单。
     func roamingSongs(platformID: String) async -> [Song] {
+        // 每次打乱再播：插件拉回的列表顺序固定（Apple Music 实测），
+        // 不打乱就每次点漫游都是同一首起播。英文歌先屏蔽。
+        func ready(_ songs: [Song]) -> [Song] {
+            Self.noEnglishSongs(songs).shuffled()
+        }
         let fm = await recommendationSongs(platformID: platformID,
                                            member: "getPersonalFm")
-        if !fm.isEmpty { return fm }
+        if !fm.isEmpty { return ready(fm) }
         let recommended = await recommendedSongs(platformID: platformID)
-        if !recommended.isEmpty { return recommended }
+        if !recommended.isEmpty { return ready(recommended) }
         let shelves = await homeShelves(onlyPlatformID: platformID)
-        for shelf in shelves where !shelf.songs.isEmpty { return shelf.songs }
+        for shelf in shelves where !shelf.songs.isEmpty { return ready(shelf.songs) }
         for shelf in shelves {
             for playlist in shelf.playlists {
                 let songs = await playlistSongs(playlist)
-                if !songs.isEmpty { return songs }
+                if !songs.isEmpty { return ready(songs) }
             }
         }
         return []
@@ -597,15 +622,10 @@ final class SodaPluginRegistry: ObservableObject {
     func dailySongs(platformID: String) async -> [Song] {
         let daily = await recommendationSongs(platformID: platformID,
                                               member: "getDailySongs")
-        if !daily.isEmpty { return daily }
+        if !daily.isEmpty { return Self.noEnglishSongs(daily) }
         let shelves = await homeShelves(onlyPlatformID: platformID)
         func chineseFirst(_ songs: [Song]) -> [Song] {
-            let chinese = songs.filter {
-                ($0.name + $0.artist).unicodeScalars.contains {
-                    (0x4E00...0x9FFF).contains(Int($0.value))
-                }
-            }
-            return chinese.count >= 10 ? chinese : songs
+            Self.noEnglishSongs(songs)
         }
         for shelf in shelves where shelf.title.contains("每日")
             || shelf.title.contains("日推") || shelf.title.lowercased().contains("daily") {
