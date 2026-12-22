@@ -481,6 +481,10 @@ struct SodaPluginPage: View {
 
     var body: some View {
         List {
+            Section {
+                Text("平台顺序：点右上角「编辑」后拖动排序（或长按拖动），首页卡片跟着变")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("已安装平台插件") {
                 if registry.platforms.filter({ !$0.isAudioSourceOnly }).isEmpty {
                     Text("还没装平台插件，从下面插件源装").foregroundStyle(.secondary)
@@ -509,6 +513,11 @@ struct SodaPluginPage: View {
                             registry.uninstall(pluginID: platform.pluginID)
                         }
                     }
+                }
+                .onMove { from, to in
+                    registry.movePlatforms(
+                        visible: registry.platforms.filter { !$0.isAudioSourceOnly },
+                        fromOffsets: from, toOffset: to)
                 }
             }
             Section("音源插件（只解析播放，不用登录）") {
@@ -559,6 +568,7 @@ struct SodaPluginPage: View {
         }
         .navigationTitle("插件 / 登录")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar { EditButton() }
         .onAppear { registry.loadIfNeeded() }
         .sheet(isPresented: $showFilePicker) {
             PluginDocumentPicker { url in

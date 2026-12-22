@@ -40,6 +40,22 @@ final class SodaPluginRegistry: ObservableObject {
     /// 交回去，插件里才算已登录（同 Coda 的 pushSession）。
     private var pushedSessions: [String: String] = [:]
 
+    /// 用户自调的平台顺序（插件页拖动排序），首页卡片跟着这个顺序。
+    private var customOrder: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "soda.plugin.order") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "soda.plugin.order") }
+    }
+
+    /// 插件页拖动排序后调用：visible 是页面上显示的平台（不含音源插件）。
+    func movePlatforms(visible: [Platform], fromOffsets: IndexSet, toOffset: Int) {
+        var ids = visible.map(\.id)
+        ids.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        // 没显示的（音源等）保留在后面，不丢顺序记录。
+        let rest = customOrder.filter { !ids.contains($0) }
+        customOrder = ids + rest
+        rebuild()
+    }
+
     private var disabledIDs: Set<String> {
         get { Set(UserDefaults.standard.stringArray(forKey: "soda.plugin.disabled") ?? []) }
         set { UserDefaults.standard.set(Array(newValue), forKey: "soda.plugin.disabled") }
@@ -103,10 +119,13 @@ final class SodaPluginRegistry: ObservableObject {
                         })
             }
         }
-        // Coda 首页顺序：网易/QQ/酷狗/汽水/波点/酷我/咪咕/Apple，其余按名。
+        // 用户调过的顺序优先；没调过的按默认：网易/QQ/酷狗/汽水/波点/酷我/咪咕/Apple，其余按名。
+        let custom = customOrder
         let order = ["netease", "qq", "kugou", "qishui", "bodian", "kuwo", "migu", "applemusic", "bilibili"]
         platforms = byID.values.sorted {
-            (order.firstIndex(of: $0.id) ?? 99, $0.name) < (order.firstIndex(of: $1.id) ?? 99, $1.name)
+            let a = (custom.firstIndex(of: $0.id) ?? 1000 + (order.firstIndex(of: $0.id) ?? 99), $0.name)
+            let b = (custom.firstIndex(of: $1.id) ?? 1000 + (order.firstIndex(of: $1.id) ?? 99), $1.name)
+            return a < b
         }
     }
 
