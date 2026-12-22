@@ -67,7 +67,9 @@ struct CodaCardsSection: View {
             if hasQishui { qishuiModesSection }
             shelvesSection
         }
-        .task { await load() }
+        // 平台/登录状态变了就重拉（刚登录完回首页不用杀 App）。
+        .task(id: enabled.map { $0.id + ":" + ($0.nickname ?? "") }
+            .joined(separator: ",")) { await load() }
         .sheet(item: $dailyList) { daily in
             NavigationStack {
                 List {
@@ -106,48 +108,37 @@ struct CodaCardsSection: View {
 
     private func load() async {
         registry.loadIfNeeded()
-        if !shelves.isEmpty { return }
+        await registry.ensureReady()
         loading = true
-        async let shelvesTask = registry.homeShelves()
-        await loadCardCovers()
-        shelves = await shelvesTask
-        // 货架到了再补一次封面（直拉没拉到的平台用货架首图）。
-        for platform in enabled where cardCovers[platform.id] == nil {
-            if let cover = shelfCover(platform.id) {
-                cardCovers[platform.id] = cover
-            }
-        }
-        persistCardCovers()
-        loading = false
-    }
-
-    /// 各平台并行直拉推荐首图作卡片封面，拉到就缓存，
-    /// 下次打开先出缓存图，不再等网络。
-    private func loadCardCovers() async {
-        let targets = enabled
-        guard !targets.isEmpty else { return }
         coversLoading = true
-        defer { coversLoading = false }
-        await withTaskGroup(of: (String, String?).self) { group in
-            for platform in targets {
-                group.addTask { @MainActor in
-                    var songs = await registry.recommendedSongs(
-                        platformID: platform.id)
-                    if songs.first?.cover == nil {
-                        songs = await registry.dailySongs(
-                            platformID: platform.id)
-                    }
-                    return (platform.id,
-                            songs.first(where: { $0.cover != nil })?.cover)
-                }
-            }
-            for await (id, cover) in group {
-                if let cover, !cover.isEmpty {
-                    cardCovers[id] = cover
-                }
+        defer { loading = false; coversLoading = false }
+        // 只拉一遍：各平台货架哪个先回来哪个先上屏，卡片封面
+        // 直接用货架首图并缓存。以前货架和卡片封面各拉一遍、
+        // 封面拉不到还去拉每日推荐补，同一插件排队重复请求，
+        // 全部卡片超慢、汽水直接加载失败（2026-12-22 实测）。
+        var byPlatform: [String: [SodaPluginRegistry.HomeShelf]] = [:]
+        let order = enabled.map(\.id)
+        func apply(_ platformID: String,
+                   _ mine: [SodaPluginRegistry.HomeShelf]) {
+            byPlatform[platformID] = mine
+            shelves = order.flatMap { byPlatform[$0] ?? [] }
+            if let cover = mine.lazy.flatMap({ shelf in
+                shelf.songs.compactMap(\.cover)
+                    + shelf.playlists.compactMap(\.cover)
+            }).first(where: { !$0.isEmpty }) {
+                cardCovers[platformID] = cover
+                persistCardCovers()
             }
         }
-        persistCardCovers()
+        let all = await registry.homeShelves { platformID, mine in
+            apply(platformID, mine)
+        }
+        // 命中缓存时没有逐平台回调，整批套上。
+        if byPlatform.isEmpty {
+            for platformID in order {
+                apply(platformID, all.filter { $0.platformID == platformID })
+            }
+        }
     }
 
     private func persistCardCovers() {
@@ -293,7 +284,7 @@ struct CodaCardsSection: View {
                 if let first = songs.first {
                     player.play(first, in: songs)
                 } else {
-                    message = "\(platform.name)漫游没拉到歌，先确认插件已登录再试"
+                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)漫游没拉到歌，登录状态可能过期，去「我的」→ 插件里重新登录"
                 }
             }
         }
@@ -310,7 +301,7 @@ struct CodaCardsSection: View {
                 let songs = await registry.dailySongs(platformID: platform.id)
                 busyCard = nil
                 if songs.isEmpty {
-                    message = "\(platform.name)每日推荐没拉到歌，先确认插件已登录再试"
+                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)每日推荐没拉到歌，登录状态可能过期，去「我的」→ 插件里重新登录"
                 } else {
                     dailyList = DailyList(title: "\(platform.shortName)每日推荐", songs: songs)
                 }
@@ -949,87 +940,14 @@ struct SodaPluginLoginSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(platform.name) {
-                    if let nickname = live.nickname {
-                        LabeledContent("已登录", value: nickname)
-                        Button("退出登录", role: .destructive) {
-                            Task { await registry.logout(live); dismiss() }
-                        }
-                    } else {
-                        if let image = qr?.image {
-                            Image(uiImage: image)
-                                .interpolation(.none).resizable().scaledToFit()
-                                .frame(width: 220, height: 220)
-                                .frame(maxWidth: .infinity)
-                        }
-                        Text(status).font(.subheadline).foregroundStyle(.secondary)
-                        // 多个扫码渠道时能切换（咪咕有 TV 渠道，用 App 扫会失败）。
-                        let channels = registry.qrChannels(live)
-                        if channels.count > 1 {
-                            Picker("扫码方式", selection: Binding(
-                                get: { qrChannelID
-                                    ?? registry.defaultQRChannel(live)?.id
-                                    ?? channels[0].id },
-                                set: { qrChannelID = $0; startQR() })) {
-                                ForEach(channels) { channel in
-                                    Text(channel.name).tag(channel.id)
-                                }
-                            }
-                        }
-                        if registry.hasAuth(live, "createQr") {
-                            Button(qr == nil ? "扫码登录" : "刷新二维码") { startQR() }
-                                .disabled(busy)
-                        }
-                        if registry.hasAuth(live, "webLogin") {
-                            Button("网页登录") {
-                                busy = true; status = "正在打开登录页…"
-                                Task {
-                                    do {
-                                        try await registry.webLogin(live)
-                                        status = "登录成功"; dismiss()
-                                    } catch {
-                                        status = "登录失败：\(error.localizedDescription)"
-                                    }
-                                    busy = false
-                                }
-                            }.disabled(busy)
-                        }
-                    }
-                }
-                if live.nickname == nil, registry.hasAuth(live, "sendSmsCode") {
-                    Section("手机号验证码") {
-                        TextField("手机号", text: $phone)
-                            .keyboardType(.phonePad)
-                        HStack {
-                            TextField("验证码", text: $code)
-                                .keyboardType(.numberPad)
-                            Button("发验证码") {
-                                busy = true
-                                Task {
-                                    do {
-                                        try await registry.sendSMSCode(live, phone: phone)
-                                        status = "验证码已发"
-                                    } catch {
-                                        status = "发送失败：\(error.localizedDescription)"
-                                    }
-                                    busy = false
-                                }
-                            }.disabled(busy || phone.isEmpty)
-                        }
-                        Button("验证码登录") {
-                            busy = true
-                            Task {
-                                do {
-                                    try await registry.smsLogin(
-                                        live, phone: phone, code: code)
-                                    status = "登录成功"; dismiss()
-                                } catch {
-                                    status = "登录失败：\(error.localizedDescription)"
-                                }
-                                busy = false
-                            }
-                        }.disabled(busy || phone.isEmpty || code.isEmpty)
-                    }
+                // 咪咕扫码实测老是 TV 失败（插件只有一个扫码渠道，
+                // 没有别的渠道可切），短信验证码放最前面推荐用。
+                if live.id == "migu", live.nickname == nil {
+                    smsSection
+                    qrSection
+                } else {
+                    qrSection
+                    smsSection
                 }
             }
             .navigationTitle("\(platform.name)登录")
@@ -1040,7 +958,9 @@ struct SodaPluginLoginSheet: View {
                 }
             }
             .onAppear {
-                if live.nickname == nil, registry.hasAuth(live, "createQr") {
+                if live.nickname == nil, live.id == "migu" {
+                    status = "先用上面短信验证码登录；想扫码点下面「扫码登录」生成二维码"
+                } else if live.nickname == nil, registry.hasAuth(live, "createQr") {
                     startQR()
                 } else if live.nickname == nil {
                     status = "选下面的方式登录"
@@ -1066,6 +986,100 @@ struct SodaPluginLoginSheet: View {
                     .interactiveDismissDisabled()
             }
         }
+    }
+
+    @ViewBuilder
+    private var qrSection: some View {
+            Section(platform.name) {
+                if let nickname = live.nickname {
+                    LabeledContent("已登录", value: nickname)
+                    Button("退出登录", role: .destructive) {
+                        Task { await registry.logout(live); dismiss() }
+                    }
+                } else {
+                    if let image = qr?.image {
+                        Image(uiImage: image)
+                            .interpolation(.none).resizable().scaledToFit()
+                            .frame(width: 220, height: 220)
+                            .frame(maxWidth: .infinity)
+                    }
+                    Text(status).font(.subheadline).foregroundStyle(.secondary)
+                        if live.id == "migu" {
+                            Text("咪咕扫码只能用咪咕音乐 App「我的 → 扫一扫」，微信或咪咕视频扫会显示 TV 失败；同一台手机先截屏，再在咪咕音乐扫一扫里从相册识别。还不行就用上面的短信验证码。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    // 多个扫码渠道时能切换（咪咕有 TV 渠道，用 App 扫会失败）。
+                    let channels = registry.qrChannels(live)
+                    if channels.count > 1 {
+                        Picker("扫码方式", selection: Binding(
+                            get: { qrChannelID
+                                ?? registry.defaultQRChannel(live)?.id
+                                ?? channels[0].id },
+                            set: { qrChannelID = $0; startQR() })) {
+                            ForEach(channels) { channel in
+                                Text(channel.name).tag(channel.id)
+                            }
+                        }
+                    }
+                    if registry.hasAuth(live, "createQr") {
+                        Button(qr == nil ? "扫码登录" : "刷新二维码") { startQR() }
+                            .disabled(busy)
+                    }
+                    if registry.hasAuth(live, "webLogin") {
+                        Button("网页登录") {
+                            busy = true; status = "正在打开登录页…"
+                            Task {
+                                do {
+                                    try await registry.webLogin(live)
+                                    status = "登录成功"; dismiss()
+                                } catch {
+                                    status = "登录失败：\(error.localizedDescription)"
+                                }
+                                busy = false
+                            }
+                        }.disabled(busy)
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var smsSection: some View {
+            if live.nickname == nil, registry.hasAuth(live, "sendSmsCode") {
+                Section(live.id == "migu" ? "手机号验证码（推荐，扫码老失败就用这个）" : "手机号验证码") {
+                    TextField("手机号", text: $phone)
+                        .keyboardType(.phonePad)
+                    HStack {
+                        TextField("验证码", text: $code)
+                            .keyboardType(.numberPad)
+                        Button("发验证码") {
+                            busy = true
+                            Task {
+                                do {
+                                    try await registry.sendSMSCode(live, phone: phone)
+                                    status = "验证码已发"
+                                } catch {
+                                    status = "发送失败：\(error.localizedDescription)"
+                                }
+                                busy = false
+                            }
+                        }.disabled(busy || phone.isEmpty)
+                    }
+                    Button("验证码登录") {
+                        busy = true
+                        Task {
+                            do {
+                                try await registry.smsLogin(
+                                    live, phone: phone, code: code)
+                                status = "登录成功"; dismiss()
+                            } catch {
+                                status = "登录失败：\(error.localizedDescription)"
+                            }
+                            busy = false
+                        }
+                    }.disabled(busy || phone.isEmpty || code.isEmpty)
+                }
+            }
     }
 
     private func startQR() {

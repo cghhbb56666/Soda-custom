@@ -49,7 +49,6 @@ struct ContentView: View {
         }
         .modifier(MiniPlayerAccessory(showPlayer: $showPlayer))
         .animation(SodaMotion.animation(reduceMotion: reduceMotion, kind: .emphasis), value: player.current != nil)
-        .fullScreenCover(isPresented: $showPlayer) { PlayerView() }
         .sheet(isPresented: $showOnboarding) { OnboardingView().sodaBottomSheet(.large) }
         .alert("播放失败", isPresented: Binding(get: { player.error != nil && !showPlayer }, set: { if !$0 { player.error = nil } })) {
             Button("一键换线") { player.switchSource() }
@@ -345,6 +344,10 @@ struct CoverImage: View {
 struct MiniPlayerAccessory: ViewModifier {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
+    // 照 Coda 的播放页进出（用户 2026-12-22 要求）：iOS 18+ 系统缩放
+    // 转场，播放页从底部小播放条放大打开，下拉跟手缩回去退出；
+    // 以前是整页盖上来、松手过阈值才关，不顺手。
+    @Namespace private var playerTransition
     // Reference behaviour: attach the accessory only while a track is
     // loaded. Leaving tabViewBottomAccessory on with empty content still
     // renders an empty translucent platter above the tab bar when idle,
@@ -352,18 +355,44 @@ struct MiniPlayerAccessory: ViewModifier {
     // the TabView identity stable across the toggle.
     @ViewBuilder
     func body(content: Content) -> some View {
-        if player.current != nil {
-            if #available(iOS 26.0, *) {
-                content.tabViewBottomAccessory {
-                    InlineAwareMiniPlayer { showPlayer = true }
+        Group {
+            if player.current != nil {
+                if #available(iOS 26.0, *) {
+                    content.tabViewBottomAccessory {
+                        InlineAwareMiniPlayer { showPlayer = true }
+                            .modifier(PlayerZoomSource(namespace: playerTransition))
+                    }
+                } else {
+                    content.safeAreaInset(edge: .bottom) {
+                        MiniPlayer { showPlayer = true }
+                            .modifier(PlayerZoomSource(namespace: playerTransition))
+                            .padding(.bottom, 52)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
             } else {
-                content.safeAreaInset(edge: .bottom) {
-                    MiniPlayer { showPlayer = true }
-                        .padding(.bottom, 52)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                content
             }
+        }
+        .fullScreenCover(isPresented: $showPlayer) {
+            if #available(iOS 18.0, *) {
+                PlayerView()
+                    .navigationTransition(.zoom(
+                        sourceID: "soda.player", in: playerTransition))
+                    .presentationBackground(.clear)
+            } else {
+                PlayerView()
+            }
+        }
+    }
+}
+
+private struct PlayerZoomSource: ViewModifier {
+    let namespace: Namespace.ID
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.matchedTransitionSource(id: "soda.player", in: namespace)
         } else {
             content
         }

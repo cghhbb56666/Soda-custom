@@ -566,7 +566,9 @@ final class SodaPluginRegistry: ObservableObject {
                                          member: "getPersonalFm")
     }
 
-    func homeShelves(onlyPlatformID: String? = nil) async -> [HomeShelf] {
+    func homeShelves(onlyPlatformID: String? = nil,
+                     onPlatform: (@MainActor (String, [HomeShelf]) -> Void)? = nil)
+        async -> [HomeShelf] {
         await ensureReady()
         // 全平台货架也缓存（登录/插件变化时 shelvesCache 会清），
         // 回到漫游页不用每次重拉，治加载卡慢（build163 实测）。
@@ -579,17 +581,21 @@ final class SodaPluginRegistry: ObservableObject {
             $0.enabled && !$0.isAudioSourceOnly
                 && (onlyPlatformID == nil || onlyPlatformID == $0.id)
         }
-        // 各平台并行拉货架，不再逐个串行等（慢平台拖住全部卡片）。
+        // 各平台并行拉，哪个先回来哪个先上屏（onPlatform 回调），
+        // 不等最慢的平台拖住全部卡片（2026-12-22 实测全部卡片超慢）。
         let perPlatform = await withTaskGroup(
-            of: (Int, [HomeShelf]).self) { group in
+            of: (Int, String, [HomeShelf]).self) { group in
             for (index, platform) in targets.enumerated() {
                 group.addTask { @MainActor in
-                    (index, await self.homeShelves(for: platform))
+                    (index, platform.id, await self.homeShelves(for: platform))
                 }
             }
             var collected: [[HomeShelf]] =
                 Array(repeating: [], count: targets.count)
-            for await (index, mine) in group { collected[index] = mine }
+            for await (index, platformID, mine) in group {
+                collected[index] = mine
+                onPlatform?(platformID, mine)
+            }
             return collected
         }
         let shelves = perPlatform.flatMap { $0 }
@@ -607,7 +613,7 @@ final class SodaPluginRegistry: ObservableObject {
                let runtime = runtime(for: platform),
                let feed = try? await runtime.invoke(
                 source: platform.id, capability: "coda.home@1",
-                member: "getHomeFeed", []),
+                member: "getHomeFeed", [], timeout: 12),
                let feedObject = feed.object {
                 let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
                 var ordered: [(String, String, String)] = blocks.compactMap { block in
@@ -618,7 +624,9 @@ final class SodaPluginRegistry: ObservableObject {
                 if ordered.isEmpty {
                     ordered = feedObject.keys.sorted().map { ($0, $0, "songs") }
                 }
-                for (slot, title, layout) in ordered where slot != "radios" {
+                // 电台栏目也留（Coda 首页有电台；汽水首页只有电台，
+                // 以前跳过它汽水就没栏目、卡片也没封面，加载失败）。
+                for (slot, title, layout) in ordered {
                     guard let items = feedObject[slot]?.array, !items.isEmpty else { continue }
                     var shelf = HomeShelf(platformID: platform.id,
                                           platformName: platform.shortName, title: title)

@@ -387,16 +387,30 @@ struct PlayerView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            // 照 Coda：顶部小横条提示下拉退出，点它也关。
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(.white.opacity(0.52))
+                    .frame(width: 60, height: 5)
+                    .padding(.top, 8)
+                    .frame(width: 180, height: 44, alignment: .top)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismiss() }
+                    .accessibilityLabel("下拉关闭播放页")
+            }
             // The close swipe covers the page but never starts in
             // the bottom controls: dragging the progress bar (or the
             // volume slider) rightward used to close the player.
+            // iOS 18+ 下拉退出交给系统缩放转场跟手处理，这里只留
+            // 右滑关闭，免得两个手势打架；旧系统才用阈值下拉。
             .simultaneousGesture(dismissDrag(
                 pageHeight: geo.size.height,
                 excludedBottomHeight: (panel == .lyrics
                     ? metrics.controlsHeight : metrics.utilityHeight) + 32,
-                // Down-swipe closes only from the cover state; in
-                // lyrics/queue/comments a downward drag is scroll.
-                allowDown: panel == .lyrics && !showLyrics))
+                allowDown: {
+                    if #available(iOS 18.0, *) { return false }
+                    return panel == .lyrics && !showLyrics
+                }()))
         }
         // Player controls are white on the deepened theme backdrop,
         // whatever the theme's own text colour is.
