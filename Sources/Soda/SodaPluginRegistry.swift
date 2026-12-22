@@ -576,10 +576,12 @@ final class SodaPluginRegistry: ObservableObject {
 
 
     /// 屏蔽英文歌（用户 2026-12-22 要求）：歌名+歌手没有中日韩文字、
-    /// 且歌名含英文字母的，不进漫游/每日列表。全被滤掉时退回原列表，
-    /// 免得卡片点了没反应。
-    static func noEnglishSongs(_ songs: [Song]) -> [Song] {
-        let kept = songs.filter { song in
+    /// 且歌名含英文字母的，不进漫游/每日列表。
+    /// 注意：只过滤不兜底。build158 实测 Apple 每日推荐基本全是英文，
+    /// 过滤后只剩 1 首——不够时由调用方去其它栏目/歌单补中文歌，
+    /// 不能只剩一首就交差，也不能把英文歌放回来凑数。
+    static func nonEnglishSongs(_ songs: [Song]) -> [Song] {
+        songs.filter { song in
             let text = song.name + song.artist
             let hasCJK = text.unicodeScalars.contains {
                 (0x4E00...0x9FFF).contains(Int($0.value))
@@ -591,61 +593,101 @@ final class SodaPluginRegistry: ObservableObject {
                 (65...90).contains(Int($0.value)) || (97...122).contains(Int($0.value))
             }
         }
-        return kept.isEmpty ? songs : kept
+    }
+
+    /// 把一批歌过滤英文、去重后并入结果，凑够 target 首为止。
+    static func collectNonEnglish(_ songs: [Song], into result: inout [Song],
+                                  seen: inout Set<String>, target: Int) {
+        for song in nonEnglishSongs(songs) {
+            if result.count >= target { return }
+            let key = (song.name + "|" + song.artist).lowercased()
+            if seen.insert(key).inserted { result.append(song) }
+        }
+    }
+
+    /// 首页栏目歌单按「像华语歌单的排前面」排序，补歌时先拉这些。
+    static func chinesePlaylistsFirst(_ playlists: [HomePlaylist]) -> [HomePlaylist] {
+        let hints = ["华语", "中文", "国语", "粤语", "放松", "能量", "每日", "推荐"]
+        return playlists.sorted { a, b in
+            let sa = hints.contains { a.title.contains($0) } ? 0 : 1
+            let sb = hints.contains { b.title.contains($0) } ? 0 : 1
+            return sa < sb
+        }
+    }
+
+    /// 从首页栏目歌曲 + 歌单里补非英文歌，直到凑够 target。
+    func supplementNonEnglish(platformID: String, into result: inout [Song],
+                              seen: inout Set<String>, target: Int) async {
+        if result.count >= target { return }
+        let shelves = await homeShelves(onlyPlatformID: platformID)
+        for shelf in shelves {
+            Self.collectNonEnglish(shelf.songs, into: &result, seen: &seen, target: target)
+            if result.count >= target { return }
+        }
+        // 歌单逐个拉，最多拉 10 个，免得等太久；华语向歌单优先。
+        var fetched = 0
+        for playlist in Self.chinesePlaylistsFirst(shelves.flatMap(\.playlists)) {
+            if result.count >= target || fetched >= 10 { return }
+            fetched += 1
+            let songs = await playlistSongs(playlist)
+            Self.collectNonEnglish(songs, into: &result, seen: &seen, target: target)
+        }
     }
 
     /// 漫游：点开直放。推荐流优先，其次首页栏目歌曲/歌单。
     func roamingSongs(platformID: String) async -> [Song] {
         // 每次打乱再播：插件拉回的列表顺序固定（Apple Music 实测），
-        // 不打乱就每次点漫游都是同一首起播。英文歌先屏蔽。
-        func ready(_ songs: [Song]) -> [Song] {
-            Self.noEnglishSongs(songs).shuffled()
-        }
+        // 不打乱就每次点漫游都是同一首起播。英文歌屏蔽，过滤后太少
+        // 就去首页补中文歌，不能只剩一首反复播。
+        var result: [Song] = []
+        var seen = Set<String>()
+        let target = 30
         let fm = await recommendationSongs(platformID: platformID,
                                            member: "getPersonalFm")
-        if !fm.isEmpty { return ready(fm) }
-        let recommended = await recommendedSongs(platformID: platformID)
-        if !recommended.isEmpty { return ready(recommended) }
-        let shelves = await homeShelves(onlyPlatformID: platformID)
-        for shelf in shelves where !shelf.songs.isEmpty { return ready(shelf.songs) }
-        for shelf in shelves {
-            for playlist in shelf.playlists {
-                let songs = await playlistSongs(playlist)
-                if !songs.isEmpty { return ready(songs) }
-            }
+        Self.collectNonEnglish(fm, into: &result, seen: &seen, target: target)
+        if result.count < 15 {
+            let recommended = await recommendedSongs(platformID: platformID)
+            Self.collectNonEnglish(recommended, into: &result, seen: &seen, target: target)
         }
-        return []
+        if result.count < 15 {
+            await supplementNonEnglish(platformID: platformID, into: &result,
+                                       seen: &seen, target: target)
+        }
+        // 全平台一首中文歌都补不到时才退回原列表，免得点了没反应。
+        if result.isEmpty { return fm.shuffled() }
+        return result.shuffled()
     }
 
-    /// 每日：进列表自己挑，和漫游不是一回事。栏目「每日」优先，
-    /// 其次按日期轮换栏目歌单（华语优先），再其次推荐歌曲。
+    /// 每日：进列表自己挑，和漫游不是一回事。每日推荐优先，
+    /// 英文歌屏蔽后不够一页（Apple 实测只剩 1 首）就去首页
+    /// 栏目/华语歌单补中文歌，凑够再显示。
     func dailySongs(platformID: String) async -> [Song] {
+        var result: [Song] = []
+        var seen = Set<String>()
+        let target = 30
         let daily = await recommendationSongs(platformID: platformID,
                                               member: "getDailySongs")
-        if !daily.isEmpty { return Self.noEnglishSongs(daily) }
+        Self.collectNonEnglish(daily, into: &result, seen: &seen, target: target)
+        if result.count >= 15 { return result }
         let shelves = await homeShelves(onlyPlatformID: platformID)
-        func chineseFirst(_ songs: [Song]) -> [Song] {
-            Self.noEnglishSongs(songs)
-        }
         for shelf in shelves where shelf.title.contains("每日")
             || shelf.title.contains("日推") || shelf.title.lowercased().contains("daily") {
-            if !shelf.songs.isEmpty { return chineseFirst(shelf.songs) }
-            for playlist in shelf.playlists {
+            Self.collectNonEnglish(shelf.songs, into: &result, seen: &seen, target: target)
+            for playlist in shelf.playlists where result.count < target {
                 let songs = await playlistSongs(playlist)
-                if !songs.isEmpty { return chineseFirst(songs) }
+                Self.collectNonEnglish(songs, into: &result, seen: &seen, target: target)
             }
         }
-        let playlists = shelves.flatMap(\.playlists)
-        if !playlists.isEmpty {
-            let day = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 0
-            for offset in 0..<min(playlists.count, 6) {
-                let songs = await playlistSongs(playlists[(day + offset) % playlists.count])
-                if songs.count >= 10 { return chineseFirst(songs) }
-            }
+        if result.count < target {
+            await supplementNonEnglish(platformID: platformID, into: &result,
+                                       seen: &seen, target: target)
         }
-        let shelfSongs = shelves.flatMap(\.songs)
-        if !shelfSongs.isEmpty { return chineseFirst(shelfSongs) }
-        return chineseFirst(await recommendedSongs(platformID: platformID))
+        if result.count < 15 {
+            let recommended = await recommendedSongs(platformID: platformID)
+            Self.collectNonEnglish(recommended, into: &result, seen: &seen, target: target)
+        }
+        if result.isEmpty { return daily }
+        return result
     }
 }
 
