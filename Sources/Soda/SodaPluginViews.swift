@@ -1,0 +1,750 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+// Coda 卡片页 + 插件页 + 插件登录（2026-12-22 搬入 Soda）。
+// 首页精选：每平台只留私人漫游（QQ 猜你喜欢/汽水推荐等价）+ 每日推荐；
+// 汽水听歌模式只留 6 个居中；下面栏目（各平台首页货架）不删，
+// Soda 原有栏目保留在卡片页下方。
+
+struct CodaCardsSection: View {
+    @EnvironmentObject var player: Player
+    @ObservedObject private var registry = SodaPluginRegistry.shared
+    @State private var shelves: [SodaPluginRegistry.HomeShelf] = []
+    @State private var loading = false
+    @State private var busyCard: String?
+    @State private var message: String?
+    @State private var dailyList: DailyList?
+
+    private struct DailyList: Identifiable {
+        let id = UUID(); let title: String; let songs: [Song]
+    }
+
+    private var enabled: [SodaPluginRegistry.Platform] {
+        registry.platforms.filter(\.enabled)
+    }
+    private var hasQishui: Bool { enabled.contains { $0.id == "qishui" } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
+            featuredSection
+            if hasQishui { qishuiModesSection }
+            shelvesSection
+        }
+        .task { await load() }
+        .sheet(item: $dailyList) { daily in
+            NavigationStack {
+                List {
+                    Section {
+                        HStack(spacing: SodaSpacing.md) {
+                            Button {
+                                if let first = daily.songs.first {
+                                    player.play(first, in: daily.songs)
+                                }
+                            } label: {
+                                Label("播放全部", systemImage: "play.fill")
+                            }
+                            Button {
+                                let shuffled = daily.songs.shuffled()
+                                if let first = shuffled.first {
+                                    player.play(first, in: shuffled)
+                                }
+                            } label: {
+                                Label("随机播放", systemImage: "shuffle")
+                            }
+                        }
+                    }
+                    ForEach(daily.songs) { song in
+                        SongRow(song: song, list: daily.songs)
+                    }
+                }
+                .navigationTitle(daily.title)
+                .navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .alert("提示", isPresented: Binding(
+            get: { message != nil }, set: { if !$0 { message = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(message ?? "") }
+    }
+
+    private func load() async {
+        registry.loadIfNeeded()
+        loading = true
+        shelves = await registry.homeShelves()
+        loading = false
+    }
+
+    // MARK: 精选卡片（漫游 + 每日）
+
+    private var featuredSection: some View {
+        VStack(alignment: .leading, spacing: SodaSpacing.md) {
+            SodaSectionHeader(title: "精选推荐",
+                              subtitle: enabled.isEmpty
+                                ? "装了平台插件，这里就出漫游和每日推荐卡片"
+                                : "点漫游直接播，每日推荐进列表挑")
+            if enabled.isEmpty {
+                NavigationLink { SodaPluginPage() } label: {
+                    SodaQuickAction(title: "安装平台插件",
+                                    detail: "网易云 / QQ / 酷狗 / 汽水 / 波点…",
+                                    icon: "puzzlepiece.extension.fill",
+                                    emphasized: true)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: SodaSpacing.md) {
+                        ForEach(enabled) { platform in
+                            roamingCard(platform)
+                            dailyCard(platform)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    private func cardCover(_ platformID: String) -> String? {
+        shelves.first { $0.platformID == platformID && !$0.songs.isEmpty }?
+            .songs.first?.cover
+            ?? shelves.first { $0.platformID == platformID && !$0.playlists.isEmpty }?
+            .playlists.first?.cover
+    }
+
+    private func bigCard(title: String, subtitle: String, cover: String?,
+                         busy: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            ZStack(alignment: .bottomLeading) {
+                if let cover, let url = URL(string: cover) {
+                    CoverImage(cover: cover)
+                        .frame(width: 150, height: 150)
+                        .clipped()
+                } else {
+                    LinearGradient(colors: [sodaColor, sodaColor.opacity(0.55)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .frame(width: 150, height: 150)
+                }
+                LinearGradient(colors: [.clear, .black.opacity(0.55)],
+                               startPoint: .center, endPoint: .bottom)
+                    .frame(width: 150, height: 150)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.headline).foregroundStyle(.white).lineLimit(1)
+                    Text(subtitle).font(.caption).foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                }
+                .padding(SodaSpacing.md)
+                if busy {
+                    ProgressView().tint(.white)
+                        .frame(width: 150, height: 150)
+                        .background(.black.opacity(0.25))
+                }
+            }
+            .frame(width: 150, height: 150)
+            .clipShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func roamingTitle(_ platform: SodaPluginRegistry.Platform) -> String {
+        switch platform.id {
+        case "qq": return "猜你喜欢"
+        case "qishui": return "汽水推荐"
+        default: return "私人漫游"
+        }
+    }
+
+    private func roamingCard(_ platform: SodaPluginRegistry.Platform) -> some View {
+        bigCard(title: roamingTitle(platform), subtitle: platform.name,
+                cover: cardCover(platform.id),
+                busy: busyCard == "roam-\(platform.id)") {
+            guard busyCard == nil else { return }
+            busyCard = "roam-\(platform.id)"
+            Task {
+                let songs = await registry.roamingSongs(platformID: platform.id)
+                busyCard = nil
+                if let first = songs.first {
+                    player.play(first, in: songs)
+                } else {
+                    message = "\(platform.name)漫游没拉到歌，先确认插件已登录再试"
+                }
+            }
+        }
+    }
+
+    private func dailyCard(_ platform: SodaPluginRegistry.Platform) -> some View {
+        bigCard(title: "每日推荐", subtitle: platform.name,
+                cover: cardCover(platform.id),
+                busy: busyCard == "daily-\(platform.id)") {
+            guard busyCard == nil else { return }
+            busyCard = "daily-\(platform.id)"
+            Task {
+                let songs = await registry.dailySongs(platformID: platform.id)
+                busyCard = nil
+                if songs.isEmpty {
+                    message = "\(platform.name)每日推荐没拉到歌，先确认插件已登录再试"
+                } else {
+                    dailyList = DailyList(title: "\(platform.shortName)每日推荐", songs: songs)
+                }
+            }
+        }
+    }
+
+    // MARK: 汽水听歌模式（只留 6 个，居中 3×2，随封面变色）
+
+    private var qishuiModesSection: some View {
+        let modes: [(String, String)] = [
+            ("默认推荐", "sparkles"), ("失恋必听", "heart.slash"),
+            ("熟悉模式", "person.crop.circle"), ("深夜 emo", "moon.stars"),
+            ("沉浸 0.8X", "waveform"), ("抖音漫游", "music.note"),
+        ]
+        return VStack(alignment: .leading, spacing: SodaSpacing.md) {
+            SodaSectionHeader(title: "汽水听歌模式", subtitle: "点一个直接播")
+            ZStack {
+                if let cover = player.current?.cover, let url = URL(string: cover) {
+                    CoverImage(cover: cover)
+                        .frame(maxWidth: .infinity, minHeight: 150)
+                        .clipped().blur(radius: 28).opacity(0.75)
+                } else {
+                    LinearGradient(colors: [sodaColor, sodaColor.opacity(0.5)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing)
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(),
+                        spacing: SodaSpacing.md), count: 3),
+                    spacing: SodaSpacing.md) {
+                    ForEach(modes, id: \.0) { mode in
+                        Button {
+                            guard busyCard == nil else { return }
+                            busyCard = "mode-\(mode.0)"
+                            Task {
+                                let songs = await registry.roamingSongs(platformID: "qishui")
+                                busyCard = nil
+                                if let first = songs.first {
+                                    player.play(first, in: songs.shuffled())
+                                } else {
+                                    message = "汽水模式没拉到歌，先确认汽水插件已登录"
+                                }
+                            }
+                        } label: {
+                            VStack(spacing: 6) {
+                                if busyCard == "mode-\(mode.0)" {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Image(systemName: mode.1)
+                                        .font(.title3.weight(.semibold))
+                                }
+                                Text(mode.0).font(.subheadline.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity, minHeight: 62)
+                            .background(.white.opacity(0.18),
+                                        in: RoundedRectangle(
+                                            cornerRadius: SodaRadius.card,
+                                            style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(SodaSpacing.lg)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
+        }
+    }
+
+    // MARK: 下面栏目（各平台首页货架，不删）
+
+    private var shelvesSection: some View {
+        VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
+            if loading && shelves.isEmpty && !enabled.isEmpty {
+                HStack(spacing: SodaSpacing.sm) {
+                    ProgressView()
+                    Text("正在拉各平台栏目…").font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ForEach(shelves) { shelf in
+                VStack(alignment: .leading, spacing: SodaSpacing.md) {
+                    SodaSectionHeader(title: shelf.title,
+                                      subtitle: shelf.platformName)
+                    if !shelf.songs.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: SodaSpacing.md) {
+                                ForEach(shelf.songs.prefix(30)) { song in
+                                    Button { player.play(song, in: shelf.songs) } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            if let cover = song.cover,
+                                               let url = URL(string: cover) {
+                                                CoverImage(cover: cover)
+                                                    .frame(width: 110, height: 110)
+                                                    .clipShape(RoundedRectangle(
+                                                        cornerRadius: SodaRadius.card,
+                                                        style: .continuous))
+                                            } else {
+                                                RoundedRectangle(
+                                                    cornerRadius: SodaRadius.card,
+                                                    style: .continuous)
+                                                    .fill(Color.primary.opacity(0.06))
+                                                    .frame(width: 110, height: 110)
+                                                    .overlay {
+                                                        Image(systemName: "music.note")
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                            }
+                                            Text(song.name).font(.subheadline.weight(.medium))
+                                                .lineLimit(1)
+                                            Text(song.artist).font(.caption)
+                                                .foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                        .frame(width: 110, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    if !shelf.playlists.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            LazyHStack(alignment: .top, spacing: SodaSpacing.md) {
+                                ForEach(shelf.playlists.prefix(30)) { playlist in
+                                    NavigationLink {
+                                        PluginPlaylistPage(playlist: playlist)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            if let cover = playlist.cover,
+                                               let url = URL(string: cover) {
+                                                CoverImage(cover: cover)
+                                                    .frame(width: 110, height: 110)
+                                                    .clipShape(RoundedRectangle(
+                                                        cornerRadius: SodaRadius.card,
+                                                        style: .continuous))
+                                            } else {
+                                                RoundedRectangle(
+                                                    cornerRadius: SodaRadius.card,
+                                                    style: .continuous)
+                                                    .fill(Color.primary.opacity(0.06))
+                                                    .frame(width: 110, height: 110)
+                                                    .overlay {
+                                                        Image(systemName: "music.note.list")
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                            }
+                                            Text(playlist.title)
+                                                .font(.subheadline.weight(.medium))
+                                                .lineLimit(2)
+                                        }
+                                        .frame(width: 110, alignment: .leading)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct PluginPlaylistPage: View {
+    let playlist: SodaPluginRegistry.HomePlaylist
+    @EnvironmentObject var player: Player
+    @State private var songs: [Song] = []
+    @State private var loading = true
+
+    var body: some View {
+        List {
+            if !songs.isEmpty {
+                Section {
+                    HStack(spacing: SodaSpacing.md) {
+                        Button {
+                            if let first = songs.first { player.play(first, in: songs) }
+                        } label: { Label("播放全部", systemImage: "play.fill") }
+                        Button {
+                            let shuffled = songs.shuffled()
+                            if let first = shuffled.first {
+                                player.play(first, in: shuffled)
+                            }
+                        } label: { Label("随机播放", systemImage: "shuffle") }
+                    }
+                }
+                ForEach(songs) { song in SongRow(song: song, list: songs) }
+            } else if loading {
+                HStack { ProgressView(); Text("正在加载…") }
+            } else {
+                Text("没拉到歌曲，先确认插件已登录").foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle(playlist.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            songs = await SodaPluginRegistry.shared.playlistSongs(playlist)
+            loading = false
+        }
+    }
+}
+
+// MARK: - 插件页（已安装 + 从文件/网址/插件源安装）
+
+struct SodaPluginPage: View {
+    @ObservedObject private var registry = SodaPluginRegistry.shared
+    @State private var showFilePicker = false
+    @State private var installURLText = ""
+    @State private var status: String?
+    @State private var loginPlatform: SodaPluginRegistry.Platform?
+
+    var body: some View {
+        List {
+            Section("已安装平台") {
+                if registry.platforms.isEmpty {
+                    Text("还没装平台插件，从下面插件源装").foregroundStyle(.secondary)
+                }
+                ForEach(registry.platforms) { platform in
+                    HStack(spacing: SodaSpacing.md) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(platform.name).font(.headline)
+                            Text(platform.nickname.map { "已登录：\($0)" }
+                                 ?? (platform.runtimeReady ? "未登录，点右边登录"
+                                     : (platform.runtimeError ?? "插件启动中…")))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { platform.enabled },
+                            set: { registry.setEnabled($0, platformID: platform.id) }))
+                            .labelsHidden()
+                        Button(platform.nickname == nil ? "登录" : "账号") {
+                            loginPlatform = platform
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .swipeActions {
+                        Button("卸载", role: .destructive) {
+                            registry.uninstall(pluginID: platform.pluginID)
+                        }
+                    }
+                }
+            }
+            Section("安装插件") {
+                Button { showFilePicker = true } label: {
+                    Label("从文件安装", systemImage: "folder")
+                }
+                HStack {
+                    TextField("插件网址 .codaplugin", text: $installURLText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("安装") { installFromURL() }
+                        .disabled(installURLText.trimmingCharacters(
+                            in: .whitespaces).isEmpty)
+                }
+                NavigationLink { SodaPluginSourcePage() } label: {
+                    Label("插件源", systemImage: "shippingbox")
+                }
+            }
+            if let status {
+                Section { Text(status).font(.subheadline) }
+            }
+        }
+        .navigationTitle("平台插件")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { registry.loadIfNeeded() }
+        .sheet(isPresented: $showFilePicker) {
+            PluginDocumentPicker { url in
+                showFilePicker = false
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let name = try registry.installPackage(data: Data(contentsOf: url))
+                    status = "已安装：\(name)，平台和登录入口已出现"
+                } catch {
+                    status = "安装失败：\(error.localizedDescription)"
+                }
+            } onCancel: { showFilePicker = false }
+        }
+        .sheet(item: $loginPlatform) { platform in
+            SodaPluginLoginSheet(platform: platform)
+        }
+    }
+
+    private func installFromURL() {
+        let text = installURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
+            status = "网址不对"
+            return
+        }
+        status = "正在下载安装…"
+        Task {
+            do {
+                let name = try await SodaPluginStore.install(from: url)
+                status = "已安装：\(name)，平台和登录入口已出现"
+            } catch {
+                status = "安装失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+struct SodaPluginSourcePage: View {
+    @ObservedObject private var registry = SodaPluginRegistry.shared
+    @State private var entries: [SodaPluginSourceEntry] = []
+    @State private var loading = false
+    @State private var installingID: String?
+    @State private var status: String?
+    @AppStorage("soda.pluginSourceURL")
+    private var sourceURLText = SodaPluginStore.defaultSourceURL
+
+    var body: some View {
+        List {
+            Section("锅小洋的 coda 插件源") {
+                if loading && entries.isEmpty {
+                    HStack { ProgressView(); Text("正在加载插件源…") }
+                }
+                ForEach(entries) { entry in
+                    HStack(spacing: SodaSpacing.md) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.name).font(.headline)
+                            Text([entry.version, entry.description]
+                                .filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer()
+                        if installingID == entry.id {
+                            ProgressView()
+                        } else {
+                            Button(stateText(entry)) { install(entry) }
+                                .buttonStyle(.bordered)
+                                .disabled(isCurrent(entry))
+                        }
+                    }
+                }
+            }
+            if let status { Section { Text(status).font(.subheadline) } }
+        }
+        .navigationTitle("插件源")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { if entries.isEmpty { await load() } }
+        .refreshable { await load() }
+    }
+
+    private func installedVersion(_ entry: SodaPluginSourceEntry) -> String? {
+        registry.platforms.first {
+            $0.pluginID == entry.id || $0.id == entry.id
+        }?.pluginVersion
+    }
+    private func isCurrent(_ entry: SodaPluginSourceEntry) -> Bool {
+        guard let installed = installedVersion(entry) else { return false }
+        guard let a = SemanticVersion(installed), let b = SemanticVersion(entry.version)
+        else { return installed == entry.version }
+        return a >= b
+    }
+    private func stateText(_ entry: SodaPluginSourceEntry) -> String {
+        guard let installed = installedVersion(entry) else { return "安装" }
+        if let a = SemanticVersion(installed), let b = SemanticVersion(entry.version),
+           b > a { return "更新" }
+        return "已安装"
+    }
+
+    private func load() async {
+        guard let url = URL(string: sourceURLText.trimmingCharacters(
+            in: .whitespacesAndNewlines)) else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            entries = try await SodaPluginStore.fetchSourceEntries(from: url)
+            if entries.isEmpty { status = "插件源里没有可安装的平台插件" }
+        } catch {
+            status = "加载失败：\(error.localizedDescription)，下拉重试"
+        }
+    }
+
+    private func install(_ entry: SodaPluginSourceEntry) {
+        guard let url = URL(string: entry.url) else { return }
+        installingID = entry.id
+        Task {
+            defer { installingID = nil }
+            do {
+                let name = try await SodaPluginStore.install(
+                    from: url, expectedSHA256: entry.sha256)
+                status = "已安装：\(name)，回上一页登录"
+            } catch {
+                status = "安装失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - 插件登录（扫码 / 网页 / 短信）
+
+struct SodaPluginLoginSheet: View {
+    let platform: SodaPluginRegistry.Platform
+    @ObservedObject private var registry = SodaPluginRegistry.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var qr: SodaPluginRegistry.QRCode?
+    @State private var status = "正在准备登录…"
+    @State private var phone = ""
+    @State private var code = ""
+    @State private var busy = false
+    @State private var pollTask: Task<Void, Never>?
+
+    private var live: SodaPluginRegistry.Platform {
+        registry.platform(id: platform.id) ?? platform
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(platform.name) {
+                    if let nickname = live.nickname {
+                        LabeledContent("已登录", value: nickname)
+                        Button("退出登录", role: .destructive) {
+                            Task { await registry.logout(live); dismiss() }
+                        }
+                    } else {
+                        if let image = qr?.image {
+                            Image(uiImage: image)
+                                .interpolation(.none).resizable().scaledToFit()
+                                .frame(width: 220, height: 220)
+                                .frame(maxWidth: .infinity)
+                        }
+                        Text(status).font(.subheadline).foregroundStyle(.secondary)
+                        if registry.hasAuth(live, "createQr") {
+                            Button(qr == nil ? "扫码登录" : "刷新二维码") { startQR() }
+                                .disabled(busy)
+                        }
+                        if registry.hasAuth(live, "webLogin") {
+                            Button("网页登录") {
+                                busy = true; status = "正在打开登录页…"
+                                Task {
+                                    do {
+                                        try await registry.webLogin(live)
+                                        status = "登录成功"; dismiss()
+                                    } catch {
+                                        status = "登录失败：\(error.localizedDescription)"
+                                    }
+                                    busy = false
+                                }
+                            }.disabled(busy)
+                        }
+                    }
+                }
+                if live.nickname == nil, registry.hasAuth(live, "sendSmsCode") {
+                    Section("手机号验证码") {
+                        TextField("手机号", text: $phone)
+                            .keyboardType(.phonePad)
+                        HStack {
+                            TextField("验证码", text: $code)
+                                .keyboardType(.numberPad)
+                            Button("发验证码") {
+                                busy = true
+                                Task {
+                                    do {
+                                        try await registry.sendSMSCode(live, phone: phone)
+                                        status = "验证码已发"
+                                    } catch {
+                                        status = "发送失败：\(error.localizedDescription)"
+                                    }
+                                    busy = false
+                                }
+                            }.disabled(busy || phone.isEmpty)
+                        }
+                        Button("验证码登录") {
+                            busy = true
+                            Task {
+                                do {
+                                    try await registry.smsLogin(
+                                        live, phone: phone, code: code)
+                                    status = "登录成功"; dismiss()
+                                } catch {
+                                    status = "登录失败：\(error.localizedDescription)"
+                                }
+                                busy = false
+                            }
+                        }.disabled(busy || phone.isEmpty || code.isEmpty)
+                    }
+                }
+            }
+            .navigationTitle("\(platform.name)登录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .onAppear {
+                if live.nickname == nil, registry.hasAuth(live, "createQr") {
+                    startQR()
+                } else if live.nickname == nil {
+                    status = "选下面的方式登录"
+                }
+            }
+            .onDisappear {
+                pollTask?.cancel()
+                if let qr { registry.cancelQR(live, key: qr.key) }
+            }
+        }
+    }
+
+    private func startQR() {
+        pollTask?.cancel()
+        busy = true; status = "正在生成二维码…"
+        Task {
+            do {
+                let created = try await registry.createQR(live)
+                qr = created; status = created.prompt; busy = false
+                pollTask = Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard !Task.isCancelled else { return }
+                        do {
+                            switch try await registry.checkQR(live, key: created.key) {
+                            case .waiting: break
+                            case .scanned: status = "已扫码，在手机上确认登录"
+                            case .expired: status = "二维码过期，点刷新"; return
+                            case .confirmed: status = "登录成功"; dismiss(); return
+                            case .error(let message): status = message; return
+                            }
+                        } catch {
+                            status = "检查登录失败：\(error.localizedDescription)"
+                            return
+                        }
+                    }
+                }
+            } catch {
+                status = "二维码生成失败：\(error.localizedDescription)"
+                busy = false
+            }
+        }
+    }
+}
+
+private struct PluginDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(
+            forOpeningContentTypes: [.item], asCopy: true)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        return picker
+    }
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController,
+                                context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: PluginDocumentPicker
+        init(_ parent: PluginDocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController,
+                            didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first { parent.onPick(url) }
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.onCancel()
+        }
+    }
+}

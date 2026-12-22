@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soda · iPhone Music Player, No Sign-In</title>
+<meta name="description" content="Soda is a clean cross-platform music player for iOS, Android, and Windows: no sign-in, unified search, six player styles, master-quality audio, multi-line racing, and one-tap playlist link import. iOS, Android, and Windows downloads available.">
+<meta property="og:title" content="Soda iOS · iPhone Music Player">
+<meta property="og:description" content="No sign-in. Open it, search, play, and save your favorites.">
+<meta property="og:image" content="../screenshots/classic-140.jpg">
+<link rel="icon" href="../icon.png">
+<style>
+:root{color-scheme:light dark;--accent:#e5474d;--cyan:#22b8cf;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:rgba(29,29,31,.62);--line:rgba(0,0,0,.08);--nav:rgba(245,245,247,.82)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
+a{color:var(--accent);text-decoration:none}
+img{display:block;max-width:100%}
+nav{position:sticky;top:0;z-index:20;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);background:var(--nav);border-bottom:1px solid var(--line)}
+nav .in{max-width:1180px;margin:0 auto;padding:12px 20px;display:flex;align-items:center;gap:26px}
+nav img{width:32px;height:32px;border-radius:8px}
+nav b{font-size:19px;margin-right:auto}
+nav a{color:inherit;font-size:15px;opacity:.85}
+nav a:hover{opacity:1;color:var(--accent)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 20px}
+/* hero */
+.hero{display:grid;grid-template-columns:1.05fr .95fr;gap:48px;align-items:center;padding:84px 0 64px}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:7px 16px;border-radius:999px;background:var(--card);border:1px solid var(--line);font-size:14px;font-weight:600;box-shadow:0 4px 16px rgba(0,0,0,.06)}
+.pill i{width:8px;height:8px;border-radius:50%;background:#30d158;display:inline-block}
+h1{font-size:60px;line-height:1.14;letter-spacing:-.02em;margin:26px 0 18px}
+h1 .grad{background:linear-gradient(92deg,var(--cyan),var(--accent));-webkit-background-clip:text;background-clip:text;color:transparent}
+.hero p.lead{font-size:19px;color:var(--muted);margin:0;max-width:560px}
+.btns{margin-top:34px;display:flex;gap:14px;flex-wrap:wrap}
+.btn{display:inline-block;padding:15px 32px;border-radius:999px;font-size:17px;font-weight:600;background:var(--accent);color:#fff;box-shadow:0 12px 28px rgba(229,71,77,.35)}
+.btn.ghost{background:transparent;color:var(--accent);box-shadow:inset 0 0 0 1.5px var(--accent)}
+.stats{margin-top:30px;display:flex;gap:14px;flex-wrap:wrap}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px 18px;font-size:14px;color:var(--muted)}
+.stat b{display:block;font-size:17px;color:var(--text)}
+.phones{position:relative;min-height:560px}
+.phone{position:absolute;width:262px;border-radius:44px;overflow:hidden;border:10px solid #111;box-shadow:0 32px 70px rgba(0,0,0,.32);background:#000}
+.phone img{width:100%;aspect-ratio:600/1298;object-fit:cover;display:block}
+.phone.a{left:6%;top:36px;transform:rotate(-5deg);z-index:1}
+.phone.b{right:4%;top:0;transform:rotate(4deg);z-index:2}
+.caption{margin-top:14px;font-size:13px;color:var(--muted);text-align:center}
+/* sections */
+section{padding:72px 0 8px}
+.kicker{text-align:center;font-size:15px;font-weight:700;letter-spacing:.14em;color:var(--accent);margin:0 0 10px}
+h2{text-align:center;font-size:40px;line-height:1.25;letter-spacing:-.01em;margin:0 0 12px}
+.lede{text-align:center;color:var(--muted);margin:0 auto 44px;max-width:740px;font-size:17px}
+.shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(248px,1fr));gap:26px}
+.shot{background:var(--card);border-radius:26px;padding:18px;box-shadow:0 10px 34px rgba(0,0,0,.08)}
+.shot .frame{border-radius:20px;overflow:hidden;border:1px solid var(--line);aspect-ratio:600/1298}.shot .frame img{width:100%;height:100%;object-fit:cover;display:block}
+.shot h3{font-size:19px;margin:18px 0 6px}
+.shot p{margin:0;color:var(--muted);font-size:15px}
+.styles{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:20px}
+.style{background:var(--card);border-radius:24px;padding:14px;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.07)}
+.style img{border-radius:16px;width:100%;aspect-ratio:600/1298;object-fit:cover;display:block}
+.style p{font-size:16px;font-weight:600;margin:12px 0 2px}
+.style span{font-size:13px;color:var(--muted)}
+/* download */
+.dl{background:linear-gradient(135deg,#0b2b33,#123a44 55%,#3d1620);color:#f5f5f7;border-radius:32px;padding:52px 44px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.25)}
+.dl h2{color:#fff}
+.dl .lede{color:rgba(245,245,247,.72)}
+.dl .btns{justify-content:center;margin-top:8px}
+.dl .btn.ghost{color:#fff;box-shadow:inset 0 0 0 1.5px rgba(255,255,255,.7)}
+.dl .meta{margin-top:20px;font-size:14px;color:rgba(245,245,247,.6)}
+/* features */
+.feats{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px}
+.feat{background:var(--card);border-radius:22px;padding:28px;box-shadow:0 8px 28px rgba(0,0,0,.06)}
+.feat h3{margin:0 0 8px;font-size:19px}
+.feat p{margin:0;color:var(--muted);font-size:15px}
+/* install */
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:20px}
+.step{background:var(--card);border-radius:22px;padding:30px;box-shadow:0 8px 28px rgba(0,0,0,.06)}
+.step .num{font-size:15px;font-weight:800;letter-spacing:.18em;color:var(--cyan)}
+.step h3{margin:12px 0 8px;font-size:20px}
+.step p{margin:0;color:var(--muted);font-size:15px}
+.note{max-width:820px;margin:28px auto 0;text-align:center;color:var(--muted);font-size:14px}
+/* faq */
+.faq{max-width:840px;margin:0 auto}
+.faq details{background:var(--card);border-radius:18px;padding:20px 24px;margin-bottom:14px;box-shadow:0 6px 22px rgba(0,0,0,.05)}
+.faq summary{font-weight:600;font-size:17px;cursor:pointer}
+.faq p{color:var(--muted);margin:12px 0 2px;font-size:15px}
+footer{text-align:center;color:var(--muted);padding:72px 20px 56px;font-size:14px}
+footer img{width:56px;height:56px;border-radius:14px;margin:0 auto 14px}
+@media(prefers-color-scheme:dark){
+:root{--bg:#000;--card:#1c1c1e;--text:#f5f5f7;--muted:rgba(245,245,247,.62);--line:rgba(255,255,255,.12);--nav:rgba(0,0,0,.75)}
+}
+@media(max-width:880px){
+.hero{grid-template-columns:1fr;padding-top:56px}
+h1{font-size:44px}
+.phones{min-height:500px;max-width:520px;margin:0 auto;width:100%}
+.phone{width:222px}
+nav a:not(:last-child){display:none}
+h2{font-size:32px}
+.dl{padding:40px 24px}
+}
+</style>
+</head>
+<body>
+<nav><div class="in">
+<img src="../icon.png" alt="Soda icon"><b>Soda</b>
+<a href="#screenshots">Screens</a><a href="#styles">Player Styles</a><a href="#features">Features</a><a href="#install">Install</a><a href="#faq">FAQ</a>
+<a href="../">中文</a>
+<a href="https://github.com/lauranthao/Soda">GitHub</a>
+</div></nav>
+
+<div class="wrap">
+<header class="hero">
+<div>
+<span class="pill"><i></i>iOS / Android / Windows · No account · Actively updated</span>
+<h1>Crack open a Soda<br><span class="grad">the music starts now</span></h1>
+<p class="lead">No registration, no sign-in — search for a song and play it. Six player styles to switch between, audio quality up to master tier, and playlist links you can paste in to make them yours. Install it and listen, no extra steps.</p>
+<div class="btns">
+<a class="btn" data-dl="primary" href="https://github.com/lauranthao/Soda/releases/latest">Download for iOS</a>
+<a class="btn ghost" data-dl="android" href="https://github.com/lauranthao/Soda/releases/latest">Download for Android</a>
+<a class="btn ghost" data-dl="windows" href="https://github.com/lauranthao/Soda/releases/latest">Download for Windows</a>
+</div>
+<div class="stats">
+<div class="stat"><b class="js-version">Latest</b>Current version</div>
+<div class="stat"><b>Three platforms</b>iOS / Android / Windows</div>
+<div class="stat"><b>No sign-in</b>Open and listen</div>
+<div class="stat"><b>AGPL-3.0</b>Open-source license</div>
+</div>
+</div>
+<div>
+<div class="phones">
+<div class="phone a"><img src="../screenshots/search-140.jpg" alt="Soda search screen"></div>
+<div class="phone b"><img src="../screenshots/classic-140.jpg" alt="Soda player screen"></div>
+</div>
+<p class="caption">Real device screenshots: search and player</p>
+</div>
+</header>
+
+<section id="screenshots">
+<p class="kicker">THE INTERFACE</p>
+<h2>No decoration for its own sake<br>every screen is for listening</h2>
+<p class="lede">These are real screens from Soda: find songs, browse picks, manage favorites, adjust settings — every path is short.</p>
+<div class="shots">
+<div class="shot"><div class="frame"><img src="../screenshots/search-140.jpg" alt="Search screen"></div><h3>One search box, the whole catalog</h3><p>Songs, artists, albums, and playlists in separate sections; trending searches and your history are one tap away.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/liked-140.jpg" alt="Liked songs screen"></div><h3>Liked songs</h3><p>Your favorites in one place; play or shuffle in one tap.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/roam-140.jpg" alt="Roam screen"></div><h3>When you do not know what to play</h3><p>Recommendations based on your listening habits, so there is always something playing without picking the next track.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/library-140.jpg" alt="Library screen"></div><h3>Favorites stay on your device</h3><p>Liked songs, local playlists, downloads, and recent plays in one place — no account required.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/downloads-140.jpg" alt="Downloads screen"></div><h3>Downloads / Local</h3><p>Downloads and local audio together, ready offline.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/import-playlist-140.jpg" alt="Playlist import screen"></div><h3>Paste a link, the playlist comes home</h3><p>Paste a share link to import a playlist; mainstream music service share links are supported, short links included.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/themes-140.jpg" alt="Themes screen"></div><h3>Twelve themes</h3><p>Every theme has light and dark palettes, following the system or fixed, plus custom colors.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/themes-dark-140.jpg" alt="Themes dark screen"></div><h3>Themes in dark</h3><p>The same theme, dark and handsome.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/settings-140.jpg" alt="Settings screen"></div><h3>Collapsible settings groups</h3><p>Quality, playback, appearance, effects, and line service are grouped and collapsible, so the page never feels crowded.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/recent-140.jpg" alt="Recent"></div><h3>Recent</h3><p>Pick up where you left off.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/onboarding-140.jpg" alt="First launch"></div><h3>Open and play</h3><p>No sign-up; three pages explain the basics.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/playlist-140.jpg" alt="Playlist"></div><h3>Playlists</h3><p>Your playlists, stored on device.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/offline-140.jpg" alt="Offline"></div><h3>Offline</h3><p>Only downloads shown without a network.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/ringtone-140.jpg" alt="Ringtone"></div><h3>Ringtone</h3><p>Trim a favorite passage and export it.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/lyric-poster-140.jpg" alt="Lyric poster"></div><h3>Lyric poster</h3><p>Turn a line into a shareable poster.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/artist-140.jpg" alt="Artist screen"></div><h3>Artist page</h3><p>Top songs first; play or shuffle in one tap.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/album-140.jpg" alt="Album screen"></div><h3>Album page</h3><p>The whole track list on one page.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/search-results-140.jpg" alt="Search results screen"></div><h3>Search results</h3><p>Songs, artists, albums, and playlists, clearly separated.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/comments-140.jpg" alt="Comments screen"></div><h3>Song comments</h3><p>See what other listeners say.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/report-140.jpg" alt="Listening report screen"></div><h3>Listening report</h3><p>Total plays and your most-played artists and songs, kept on device.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/car-140.jpg" alt="Car mode screen"></div><h3>Car mode</h3><p>Big artwork, big buttons, one glance and one tap.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/diagnostics-140.jpg" alt="Diagnostics screen"></div><h3>Feedback and diagnostics</h3><p>Only failure types and times are kept, redacted before copying.</p></div>
+<div class="shot"><div class="frame"><img src="../screenshots/storage-140.jpg" alt="Storage screen"></div><h3>Storage</h3><p>Cache, downloads, and app data at a glance.</p></div>
+</div>
+</section>
+
+<section id="styles">
+<p class="kicker">PLAYER LOOKS</p>
+<h2>Pick the look<br>that fits today</h2>
+<p class="lede">Switch in Settings → Appearance → Player Style. Lyrics and queue follow the same style, with every feature intact.</p>
+<div class="styles">
+<div class="style"><img src="../screenshots/classic-140.jpg" alt="Classic player"><p>Classic</p><span>Square artwork centered, clean controls</span></div>
+<div class="style"><img src="../screenshots/fullscreen-140.jpg" alt="Full-screen artwork player"><p>Full-Screen Artwork</p><span>Artwork fills the page, frosted-glass controls</span></div>
+<div class="style"><img src="../screenshots/poster-140.jpg" alt="Poster player"><p>Poster</p><span>Movie-poster layout, vertical title</span></div>
+<div class="style"><img src="../screenshots/turntable-140.jpg" alt="Turntable player"><p>Turntable</p><span>Walnut deck, knob volume control</span></div>
+<div class="style"><img src="../screenshots/vinyl-140.jpg" alt="Vinyl player"><p>Vinyl</p><span>Spinning record, tonearm down</span></div>
+<div class="style"><img src="../screenshots/glass-140.jpg" alt="Frosted glass player"><p>Frosted Glass</p><span>Artwork card over ambient light</span></div>
+</div>
+</section>
+
+<section id="lyrics">
+<p class="kicker">Six lyric layouts</p>
+<h2>Cruel Summer<br>six layouts</h2>
+<div class="styles">
+<div class="style"><img src="../screenshots/lyrics-classic-140.jpg" alt="Classic lyrics"><p>Classic</p><span>Left aligned, accent highlight</span></div>
+<div class="style"><img src="../screenshots/lyrics-karaoke-140.jpg" alt="Karaoke lyrics"><p>Karaoke</p><span>Word-by-word highlight</span></div>
+<div class="style"><img src="../screenshots/lyrics-poster-140.jpg" alt="Poster lyrics"><p>Poster</p><span>Serif subtitles</span></div>
+<div class="style"><img src="../screenshots/lyrics-turntable-140.jpg" alt="Turntable lyrics"><p>Turntable</p><span>Gold timeline</span></div>
+<div class="style"><img src="../screenshots/lyrics-glass-140.jpg" alt="Glass lyrics"><p>Glass</p><span>Frosted current line</span></div>
+<div class="style"><img src="../screenshots/lyrics-vinyl-140.jpg" alt="Vinyl lyrics"><p>Vinyl</p><span>Liner-note layout</span></div>
+</div>
+</section>
+
+<section id="download">
+<div class="dl">
+<p class="kicker" style="color:var(--cyan)">DOWNLOAD</p>
+<h2>Latest build, three platforms<br>download and install</h2>
+<p class="lede">Soda is not in app stores; builds live on GitHub Releases. iOS installs with TrollStore or your own signing, Android installs the APK directly, Windows unzips and runs.</p>
+<div class="btns">
+<a class="btn" data-dl="primary" href="https://github.com/lauranthao/Soda/releases/latest">Download for iOS</a>
+<a class="btn ghost" data-dl="android" href="https://github.com/lauranthao/Soda/releases/latest">Download for Android</a>
+<a class="btn ghost" data-dl="windows" href="https://github.com/lauranthao/Soda/releases/latest">Download for Windows</a>
+<a class="btn ghost" data-dl="backup" href="https://github.com/lauranthao/Soda/releases/latest">iOS backup mirror</a>
+<a class="btn ghost" href="https://github.com/lauranthao/Soda/releases">All versions on GitHub</a>
+</div>
+<p class="meta">Soda <span class="js-version">Latest</span> · Install updates over the old version; favorites, playlists, and downloads are kept</p>
+</div>
+</section>
+
+<section id="features">
+<p class="kicker">FEATURES</p>
+<h2>Everything you need<br>nothing you do not</h2>
+<p class="lede">Built around three things: finding songs, playing songs, keeping songs.</p>
+<div class="feats">
+<div class="feat"><h3>Unified search</h3><p>One search box across the whole catalog, with songs, artists, albums, and playlists in sections, plus trending searches and history.</p></div>
+<div class="feat"><h3>Five quality tiers</h3><p>Master, Hi-Res, lossless, high, and standard, switchable right in the player; if a tier is unavailable it steps down and shows the real tier. Download quality is set separately.</p></div>
+<div class="feat"><h3>Multi-line racing</h3><p>Several lines resolve a song in parallel and the first one through plays; failures switch lines automatically, or switch manually in one tap. Line configuration updates online, no reinstall needed.</p></div>
+<div class="feat"><h3>Cache while playing</h3><p>Songs are cached locally as they play and the next track is prepared ahead, so skips play from local files and background playback keeps going.</p></div>
+<div class="feat"><h3>AutoMix</h3><p>The next track is prepared ahead and cross-mixed at the end for continuous playback.</p></div>
+<div class="feat"><h3>Lyrics</h3><p>Line-synced lyrics, tap a line to seek; translation and romanization show when available; adjustable size, long-press to copy or make a lyric poster.</p></div>
+<div class="feat"><h3>Twelve themes</h3><p>Every theme has light and dark palettes, following the system or fixed, plus custom colors that apply instantly. Animated artwork on the lock screen and Dynamic Island.</p></div>
+<div class="feat"><h3>One-tap playlist import</h3><p>Paste a share link to import; mainstream music service share links and short links are recognized, and imported songs are matched across lines.</p></div>
+<div class="feat"><h3>Local favorites and playlists</h3><p>Liked songs and local playlists need no account; change covers, batch download, edit the queue, and export backups to merge on a new phone.</p></div>
+<div class="feat"><h3>Downloads and local music</h3><p>Download songs, albums, and playlists with visible progress; import local audio files and missing artwork, lyrics, and album info are matched automatically.</p></div>
+<div class="feat"><h3>Effects and car mode</h3><p>Equalizer with ten presets and volume leveling; car mode with big artwork and buttons in portrait or landscape; sleep timer fades out and stops.</p></div>
+<div class="feat"><h3>Listening report</h3><p>Local play counts and time, shareable as an image; a weekly summary every Monday, switchable in settings.</p></div>
+</div>
+</section>
+
+<section id="install">
+<p class="kicker">INSTALL</p>
+<h2>Download, install, listen</h2>
+<p class="lede">iOS is an IPA, Android an APK, Windows a zip — pick your platform.</p>
+<div class="steps">
+<div class="step"><span class="num">01</span><h3>Download</h3><p>Use the download button for your platform on this page, or head to GitHub Releases for the latest build.</p></div>
+<div class="step"><span class="num">02</span><h3>Install</h3><p>iOS: TrollStore directly, or sign it yourself first (keep the app extensions). Android: install the APK. Windows: unzip and run the app inside.</p></div>
+<div class="step"><span class="num">03</span><h3>Open and search</h3><p>No sign-in on first launch — search and play, or paste a playlist link to import your collection.</p></div>
+</div>
+<p class="note">iOS requires 16.0 or later; Android and Windows install directly. Install updates over the old version; favorites, playlists, and downloads are kept.</p>
+</section>
+
+<section id="faq">
+<p class="kicker">QUESTIONS</p>
+<h2>Frequently asked</h2>
+<p class="lede">Install, updates, and line configuration — answered below.</p>
+<div class="faq">
+<details><summary>Does Soda need an account?</summary><p>No. Search, playback, favorites, and downloads never ask you to register or sign in; favorites and playlists are stored locally.</p></details>
+<details><summary>How do I install it?</summary><p>iOS: download the IPA, install with TrollStore or sign it yourself (keep the app extensions). Android: install the APK. Windows: unzip and run.</p></details>
+<details><summary>Will updating lose my playlists?</summary><p>No. Install over the old version and favorites, playlists, and downloads stay. You can also export a backup in settings and merge it on a new phone.</p></details>
+<details><summary>How does line configuration update?</summary><p>Tap Update Line Configuration in settings to pull the latest configuration and check each line, no reinstall needed.</p></details>
+<details><summary>Which systems are supported?</summary><p>iOS 16.0 or later, Android, and Windows — same features, interface, and themes, with light and dark following the system.</p></details>
+</div>
+</section>
+</div>
+
+<footer>
+<img src="../icon.png" alt="Soda icon">
+<p>Soda · No sign-in, search and listen · Published by HAo Studio</p>
+<p><a href="https://github.com/lauranthao/Soda">GitHub repository</a> · <a href="https://github.com/lauranthao/Soda/releases">Download</a> · AGPL-3.0 open-source license</p>
+</footer>
+<script>
+fetch('https://api.github.com/repos/lauranthao/Soda/releases/latest',{headers:{'Accept':'application/vnd.github+json'}})
+.then(function(r){if(!r.ok)throw 0;return r.json();})
+.then(function(rel){
+  function pick(re){var a=(rel.assets||[]).filter(function(x){return re.test(x.name);})[0];return a&&a.browser_download_url;}
+  var url=pick(/\.ipa$/i),apk=pick(/\.apk$/i),win=pick(/windows.*\.zip$/i);
+  if(url){document.querySelectorAll('[data-dl="primary"]').forEach(function(a){a.href='https://gh-proxy.com/'+url;});
+  document.querySelectorAll('[data-dl="backup"]').forEach(function(a){a.href='https://gh.llkk.cc/'+url;});}
+  if(apk)document.querySelectorAll('[data-dl="android"]').forEach(function(a){a.href='https://gh-proxy.com/'+apk;});
+  if(win)document.querySelectorAll('[data-dl="windows"]').forEach(function(a){a.href='https://gh-proxy.com/'+win;});
+  var tag=(rel.tag_name||'').replace(/-build(\d+)$/,' build $1');
+  if(tag)document.querySelectorAll('.js-version').forEach(function(el){el.textContent=tag;});
+})
+.catch(function(){});
+</script>
+</body>
+</html>

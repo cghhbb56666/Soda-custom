@@ -1,0 +1,284 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main, soda-0.2.0-audit-fix, feature/soda-ui-2.0]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Pick an available iPhone simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys,re
+          d=json.load(sys.stdin)['devices']
+          cands=[]
+          for runtime,devs in d.items():
+              m=re.search(r'iOS-(\d+)-(\d+)',runtime)
+              if not m: continue
+              ver=(int(m.group(1)),int(m.group(2)))
+              if ver<(16,0): continue
+              for x in devs:
+                  if x['name'].startswith('iPhone') and x.get('isAvailable',True):
+                      cands.append((ver,x['udid']))
+          cands.sort(reverse=True)
+          print(cands[0][1] if cands else '')
+          ")
+          echo "Picked: $UDID"
+          test -n "$UDID"
+          echo "id=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Show destinations
+        run: |
+          xcodebuild -project HAoMusic.xcodeproj -scheme HAoMusic -showdestinations 2>&1 | head -n 40 | while IFS= read -r line; do echo "::notice::dest: $line"; done
+          xcrun simctl list runtimes | head -n 20 | while IFS= read -r line; do echo "::notice::runtime: $line"; done
+      - name: Build for simulator (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project HAoMusic.xcodeproj \
+            -scheme HAoMusic \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee /tmp/build.log || {
+              grep -m 20 -E "error:|BUILD FAILED|Unable|not found" /tmp/build.log | while IFS= read -r line; do echo "::error::$line"; done
+              tail -n 30 /tmp/build.log | while IFS= read -r line; do echo "::error::tail: $line"; done
+              exit 1
+            }
+
+  # SodaTests is a real unit-test target listed in the shared scheme TestAction.
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      # The runner image changes with every Xcode release, so the simulator
+      # name is discovered instead of hard-coded ("iPhone 16" does not exist
+      # on every image).
+      - name: Pick an available iPhone simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys,re
+          d=json.load(sys.stdin)['devices']
+          cands=[]
+          for runtime,devs in d.items():
+              m=re.search(r'iOS-(\d+)-(\d+)',runtime)
+              if not m: continue
+              ver=(int(m.group(1)),int(m.group(2)))
+              if ver<(16,0): continue
+              for x in devs:
+                  if x['name'].startswith('iPhone') and x.get('isAvailable',True):
+                      cands.append((ver,x['udid']))
+          cands.sort(reverse=True)
+          print(cands[0][1] if cands else '')
+          ")
+          echo "Picked: $UDID"
+          test -n "$UDID"
+          echo "id=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Run unit tests
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project HAoMusic.xcodeproj \
+            -scheme HAoMusic \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.id }}" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee /tmp/test.log || {
+              grep -m 20 -E "error:|failed|TEST FAILED|Unable" /tmp/test.log | while IFS= read -r line; do echo "::error::$line"; done
+              tail -n 30 /tmp/test.log | while IFS= read -r line; do echo "::error::tail: $line"; done
+              exit 1
+            }
+          grep -E "Test Suite|Executed [0-9]+ test" /tmp/test.log | tail -n 5 | while IFS= read -r line; do echo "::notice::$line"; done
+
+  release-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Release for device (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild -project HAoMusic.xcodeproj -scheme HAoMusic -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO build 2>&1 | tee /tmp/release.log || {
+            grep -m 20 -E "error:|BUILD FAILED|Unable" /tmp/release.log | while IFS= read -r line; do echo "::error::$line"; done
+            tail -n 30 /tmp/release.log | while IFS= read -r line; do echo "::error::tail: $line"; done
+            exit 1
+          }
+
+  # Page screenshot acceptance: install the simulator build, launch
+  # it, and capture light and dark first screens as artifacts.
+  screenshots:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pick an available iPhone simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json,sys,re
+          d=json.load(sys.stdin)['devices']
+          cands=[]
+          for runtime,devs in d.items():
+              m=re.search(r'iOS-(\d+)-(\d+)',runtime)
+              if not m: continue
+              ver=(int(m.group(1)),int(m.group(2)))
+              if ver<(16,0): continue
+              for x in devs:
+                  if x['name'].startswith('iPhone') and x.get('isAvailable',True):
+                      cands.append((ver,x['udid']))
+          cands.sort(reverse=True)
+          print(cands[0][1] if cands else '')
+          ")
+          test -n "$UDID"
+          echo "id=$UDID" >> "$GITHUB_OUTPUT"
+      - name: Build, install and screenshot
+        run: |
+          set -o pipefail
+          UDID="${{ steps.sim.outputs.id }}"
+          xcodebuild -project HAoMusic.xcodeproj -scheme HAoMusic -configuration Debug \
+            -destination "platform=iOS Simulator,id=$UDID" \
+            -derivedDataPath /tmp/soda-dd CODE_SIGNING_ALLOWED=NO build 2>&1 | tee /tmp/shot-build.log || {
+              grep -m 20 -E "error:|BUILD FAILED" /tmp/shot-build.log | while IFS= read -r line; do echo "::error::$line"; done
+              exit 1
+            }
+          APP=$(find /tmp/soda-dd -name 'HAoMusic.app' -path '*iphonesimulator*' | head -n 1)
+          test -n "$APP"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$APP"
+          mkdir -p /tmp/soda-screenshots
+          xcrun simctl ui "$UDID" appearance light
+          # Warm-up launch clears the first-launch system banner.
+          xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES
+          sleep 6
+          xcrun simctl terminate "$UDID" com.haostudio.soda || true
+          xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES -sodaScreenshotPage hotsearch
+          sleep 8
+          xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/first-screen-light.png
+          xcrun simctl ui "$UDID" appearance dark
+          sleep 2
+          xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/first-screen-dark.png
+          for style in classic karaoke poster turntable glass vinyl; do
+            xcrun simctl terminate "$UDID" com.haostudio.soda || true
+            xcrun simctl launch "$UDID" com.haostudio.soda -sodaScreenshotLyrics "$style"
+            sleep 10
+            xcrun simctl io "$UDID" screenshot "/tmp/soda-screenshots/lyrics-$style.png"
+          done
+          # Dynamic Type acceptance: larger and largest sizes.
+          xcrun simctl ui "$UDID" content_size extra-extra-large || true
+          xcrun simctl terminate "$UDID" com.haostudio.soda || true
+          xcrun simctl launch "$UDID" com.haostudio.soda -sodaScreenshotLyrics classic
+          sleep 10
+          xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/lyrics-classic-largefont.png
+          xcrun simctl ui "$UDID" content_size accessibility-extra-extra-extra-large || true
+          xcrun simctl terminate "$UDID" com.haostudio.soda || true
+          xcrun simctl launch "$UDID" com.haostudio.soda -sodaScreenshotLyrics poster
+          sleep 10
+          xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/lyrics-poster-maxfont.png
+          xcrun simctl ui "$UDID" content_size large || true
+          xcrun simctl ui "$UDID" appearance light
+          for page in onboarding search roam library settings themes liked recent downloads import artist album playlist comments report diagnostics storage car offline ringtone poster coverflow; do
+            xcrun simctl terminate "$UDID" com.haostudio.soda || true
+            xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES -sodaScreenshotPage "$page"
+            sleep 10
+            xcrun simctl io "$UDID" screenshot "/tmp/soda-screenshots/page-$page.png"
+          done
+          xcrun simctl ui "$UDID" appearance dark
+          xcrun simctl terminate "$UDID" com.haostudio.soda || true
+          xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES -sodaScreenshotPage themes
+          sleep 10
+          xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/themes-dark.png
+          xcrun simctl ui "$UDID" appearance light
+          for style in classic fullscreen poster turntable glass vinyl; do
+            xcrun simctl terminate "$UDID" com.haostudio.soda || true
+            xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES -soda.playerStyle "$style" -sodaScreenshotPage player
+            sleep 10
+            xcrun simctl io "$UDID" screenshot "/tmp/soda-screenshots/player-$style.png"
+          done
+          ls -la /tmp/soda-screenshots
+          test "$(find /tmp/soda-screenshots -name 'lyrics-*.png' | wc -l | tr -d ' ')" = "8"
+          python3 - <<'PYEOF'
+          import hashlib, pathlib, sys
+          d = pathlib.Path('/tmp/soda-screenshots')
+          def h(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          lyrics = [h(d/f'lyrics-{n}.png') for n in ('classic','karaoke','poster','turntable','glass','vinyl')]
+          first = {h(d/'first-screen-light.png'), h(d/'first-screen-dark.png')}
+          pages = [h(p) for p in sorted(d.glob('page-*.png'))]
+          players = [h(p) for p in sorted(d.glob('player-*.png'))]
+          print('pages', len(pages), 'distinct', len(set(pages)), 'players', len(players), 'distinct', len(set(players)))
+          if len(pages) != 22 or len(players) != 6:
+              sys.exit('screenshot check failed: page or player shots missing')
+          if len(set(lyrics)) != 6 or first & set(lyrics):
+              sys.exit('screenshot check failed: lyric shots are duplicates or onboarding')
+          for p in sorted(d.glob('*.png')):
+              print(p.name, p.stat().st_size)
+              if p.stat().st_size < 40000:
+                  sys.exit(f'screenshot check failed: {p.name} looks blank')
+          PYEOF
+      - name: Publish clean screenshots to README and website
+        if: github.ref == 'refs/heads/main' && contains(github.event.head_commit.message, '[publish-screenshots]')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, subprocess
+          src = pathlib.Path('/tmp/soda-screenshots')
+          dst = pathlib.Path('docs/screenshots')
+          mapping = {'first-screen-light.png': 'search', 'first-screen-dark.png': 'search-dark'}
+          for style in 'classic karaoke poster turntable glass vinyl'.split():
+              mapping[f'lyrics-{style}.png'] = f'lyrics-{style}'
+          for style in 'classic fullscreen poster turntable glass vinyl'.split():
+              mapping[f'player-{style}.png'] = style
+          rename = {'search': 'search-results', 'import': 'import-playlist', 'poster': 'lyric-poster'}
+          for page in 'onboarding search roam library settings themes liked recent downloads import artist album playlist comments report diagnostics storage car offline ringtone poster'.split():
+              mapping[f'page-{page}.png'] = rename.get(page, page)
+          mapping["themes-dark.png"] = "themes-dark"
+          assert len(mapping) == 36, len(mapping)
+          for old in list(dst.glob('*-clean.jpg')) + list(dst.glob('*-132.jpg')):
+              old.unlink()
+          for png, name in mapping.items():
+              out = dst / f'{name}-140.jpg'
+              subprocess.run(['sips', '-z', '1298', '600', '-s', 'format', 'jpeg',
+                              '-s', 'formatOptions', '80', str(src / png),
+                              '--out', str(out)], check=True, capture_output=True)
+          for doc in [pathlib.Path('README.md'), pathlib.Path('README.en.md'),
+                      pathlib.Path('docs/index.html'),
+                      pathlib.Path('docs/en/index.html')]:
+              doc.write_text(doc.read_text().replace('-clean.jpg', '-140.jpg')
+                             .replace('-132.jpg', '-140.jpg'))
+          print('published', len(list(dst.glob('*-140.jpg'))), 'screenshots')
+          PYEOF
+          git config user.name "Soda CI"
+          git config user.email "ci@haostudio.local"
+          git add README.md README.en.md docs
+          git commit -qm "[skip ci] Publish build 140 screenshots"
+          git push -q "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:main
+      - name: Publish screenshots to inspection branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -d /tmp/soda-screenshots || exit 0
+          cd /tmp/soda-screenshots
+          git init -q
+          git config user.name "Soda CI"
+          git config user.email "ci@haostudio.local"
+          git add -A
+          git commit -qm "CI screenshots ${{ github.sha }}"
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" HEAD:screenshots-ci
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soda-page-screenshots
+          path: /tmp/soda-screenshots
+          retention-days: 14

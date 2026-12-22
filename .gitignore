@@ -1,0 +1,5 @@
+# Signing keys never enter the repository.
+*.pem
+*.key
+line-config-private*
+.soda-signing/

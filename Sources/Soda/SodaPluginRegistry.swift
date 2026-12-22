@@ -1,0 +1,634 @@
+import Foundation
+import SwiftUI
+import CryptoKit
+
+// Soda 蓝本 + Coda 平台插件（2026-12-22 用户确认）：
+// 装哪个平台插件，首页卡片/栏目与登录入口就出现哪个；
+// 插件运行时为 Coda 官方插件核心（PluginCore，AGPL-3.0）。
+// Spotify 按用户要求不加。取流最高档优先，不降音质。
+@MainActor
+final class SodaPluginRegistry: ObservableObject {
+    static let shared = SodaPluginRegistry()
+
+    struct Platform: Identifiable {
+        let id: String
+        let name: String
+        let shortName: String
+        let pluginID: String
+        let pluginVersion: String
+        var enabled: Bool
+        var runtimeReady: Bool
+        var runtimeError: String?
+        var nickname: String?
+    }
+
+    @Published private(set) var platforms: [Platform] = []
+    @Published private(set) var loaded = false
+    private var runtimes: [String: PluginRuntime] = [:]
+    private var manifests: [String: PluginManifest] = [:]
+    private var loginMarkers: [String: SodaPluginLoginMarker] = [:]
+    private var loadTask: Task<Void, Never>?
+    private var shelvesCache: [String: (Date, [HomeShelf])] = [:]
+
+    private var disabledIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "soda.plugin.disabled") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue), forKey: "soda.plugin.disabled") }
+    }
+
+    private init() {}
+
+    func loadIfNeeded() {
+        guard !loaded else { return }
+        loaded = true
+        PluginInterface.shared.install()
+        loadTask = Task { await reload() }
+    }
+    func ensureReady() async { loadIfNeeded(); await loadTask?.value }
+
+    func reload() async {
+        let installed = installedManifests()
+        for (id, runtime) in runtimes where installed[id] == nil {
+            runtime.stop(); runtimes[id] = nil
+        }
+        manifests = installed
+        rebuild()
+        for (id, manifest) in installed where runtimes[id] == nil {
+            await startRuntime(manifest)
+        }
+        rebuild()
+        await restoreSessions()
+    }
+
+    private func installedManifests() -> [String: PluginManifest] {
+        let fm = FileManager.default
+        var result: [String: PluginManifest] = [:]
+        let dirs = (try? fm.contentsOfDirectory(
+            at: PluginDirectories.packages, includingPropertiesForKeys: nil)) ?? []
+        for dir in dirs {
+            guard let data = try? Data(contentsOf: dir.appendingPathComponent("plugin.json")),
+                  let manifest = try? JSONDecoder().decode(PluginManifest.self, from: data),
+                  manifest.id != "spotify",
+                  (try? manifest.validate(hostVersion: nil)) != nil
+            else { continue }
+            result[manifest.id] = manifest
+        }
+        return result
+    }
+
+    private func rebuild() {
+        var byID: [String: Platform] = [:]
+        for manifest in manifests.values.sorted(by: { $0.id < $1.id }) {
+            for source in manifest.sources where source.id != "spotify" {
+                byID[source.id] = Platform(
+                    id: source.id, name: source.name.localized,
+                    shortName: source.shortName?.localized ?? source.name.localized,
+                    pluginID: manifest.id, pluginVersion: manifest.version,
+                    enabled: !disabledIDs.contains(source.id),
+                    runtimeReady: runtimes[manifest.id]?.sourceRegistrations[source.id] != nil,
+                    runtimeError: nil,
+                    nickname: account(for: source.id)?.nickname)
+            }
+        }
+        // Coda 首页顺序：网易/QQ/酷狗/汽水/波点/酷我/咪咕/Apple，其余按名。
+        let order = ["netease", "qq", "kugou", "qishui", "bodian", "kuwo", "migu", "applemusic", "bilibili"]
+        platforms = byID.values.sorted {
+            (order.firstIndex(of: $0.id) ?? 99, $0.name) < (order.firstIndex(of: $1.id) ?? 99, $1.name)
+        }
+    }
+
+    private func startRuntime(_ manifest: PluginManifest) async {
+        let runtime = PluginRuntime(
+            manifest: manifest,
+            directory: PluginDirectories.package(manifest.id),
+            dataDirectory: PluginDirectories.data(manifest.id),
+            legacyKeys: [])
+        runtime.onRegistration = { [weak self] _, _ in
+            Task { @MainActor in self?.rebuild() }
+        }
+        runtimes[manifest.id] = runtime
+        do { try await runtime.start() } catch {
+            if let i = platforms.firstIndex(where: { $0.pluginID == manifest.id }) {
+                platforms[i].runtimeError = error.localizedDescription
+            }
+        }
+        rebuild()
+    }
+
+    // MARK: 安装 / 卸载 / 启停
+
+    @discardableResult
+    func installPackage(data: Data) throws -> String {
+        let staging = PluginDirectories.staging
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try PluginArchive.extract(data, to: staging)
+        let manifest = try JSONDecoder().decode(
+            PluginManifest.self,
+            from: Data(contentsOf: staging.appendingPathComponent("plugin.json")))
+        guard manifest.id != "spotify" else {
+            throw PluginError.host("unsupported", "Spotify 不加（按你的要求）")
+        }
+        try manifest.validate(hostVersion: nil)
+        let destination = PluginDirectories.package(manifest.id)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            runtimes[manifest.id]?.stop(); runtimes[manifest.id] = nil
+            try fm.removeItem(at: destination)
+        }
+        try fm.createDirectory(at: PluginDirectories.packages, withIntermediateDirectories: true)
+        try fm.moveItem(at: staging, to: destination)
+        manifests[manifest.id] = manifest
+        shelvesCache.removeAll()
+        rebuild()
+        Task { await startRuntime(manifest); await restoreSessions() }
+        return manifest.name.localized
+    }
+
+    func uninstall(pluginID: String) {
+        runtimes[pluginID]?.stop(); runtimes[pluginID] = nil
+        if let manifest = manifests[pluginID] {
+            for source in manifest.sources { clearAccount(for: source.id) }
+        }
+        manifests[pluginID] = nil
+        try? FileManager.default.removeItem(at: PluginDirectories.package(pluginID))
+        try? FileManager.default.removeItem(
+            at: PluginDirectories.data.appendingPathComponent(pluginID, isDirectory: true))
+        shelvesCache.removeAll()
+        rebuild()
+    }
+
+    func setEnabled(_ enabled: Bool, platformID: String) {
+        var disabled = disabledIDs
+        if enabled { disabled.remove(platformID) } else { disabled.insert(platformID) }
+        disabledIDs = disabled
+        rebuild()
+    }
+
+    func platform(id: String) -> Platform? { platforms.first { $0.id == id } }
+    private func runtime(for platform: Platform) -> PluginRuntime? { runtimes[platform.pluginID] }
+    func registration(for platform: Platform) -> PluginSourceRegistration? {
+        runtime(for: platform)?.sourceRegistrations[platform.id]
+    }
+    func hasAuth(_ platform: Platform, _ member: String) -> Bool {
+        registration(for: platform)?.has("auth@1", member) ?? false
+    }
+
+    // MARK: 账号 / 登录（auth@1：扫码 / 网页 / 短信，同 Coda）
+
+    struct Account: Codable { var credentials: [String: String]; var nickname: String }
+    private func accountKey(_ id: String) -> String { "soda.pluginAccount.\(id)" }
+    func account(for id: String) -> Account? {
+        UserDefaults.standard.data(forKey: accountKey(id))
+            .flatMap { try? JSONDecoder().decode(Account.self, from: $0) }
+    }
+    private func saveAccount(_ account: Account, for id: String) {
+        if let data = try? JSONEncoder().encode(account) {
+            UserDefaults.standard.set(data, forKey: accountKey(id))
+        }
+        rebuild()
+    }
+    private func clearAccount(for id: String) {
+        UserDefaults.standard.removeObject(forKey: accountKey(id))
+    }
+
+    private func restoreSessions() async {
+        for platform in platforms {
+            guard let account = account(for: platform.id),
+                  let runtime = runtime(for: platform) else { continue }
+            let creds = JSONValue.object(account.credentials.mapValues { .string($0) })
+            if hasAuth(platform, "restoreSession") {
+                _ = try? await runtime.invoke(source: platform.id, capability: "auth@1",
+                                              member: "restoreSession", [creds])
+            }
+            if hasAuth(platform, "getProfile"),
+               let value = try? await runtime.invoke(source: platform.id, capability: "auth@1",
+                                                     member: "getProfile", [creds]),
+               let nickname = value["nickname"]?.string, !nickname.isEmpty,
+               nickname != account.nickname {
+                saveAccount(Account(credentials: account.credentials, nickname: nickname),
+                            for: platform.id)
+            }
+        }
+    }
+
+    private func callAuth(_ platform: Platform, _ member: String,
+                          _ arguments: [JSONValue] = [],
+                          timeout: TimeInterval? = nil) async throws -> JSONValue {
+        guard let runtime = runtime(for: platform) else { throw PluginError.notRunning }
+        return try await runtime.invoke(source: platform.id, capability: "auth@1",
+                                        member: member, arguments, timeout: timeout)
+    }
+
+    private func confirmLogin(_ platform: Platform, _ value: JSONValue) throws {
+        var credentials: [String: String] = [:]
+        for (key, item) in value["credentials"]?.object ?? [:] {
+            if let text = item.string { credentials[key] = text }
+        }
+        guard !credentials.isEmpty else {
+            throw PluginError.host("script", "平台没有返回登录凭证")
+        }
+        saveAccount(Account(credentials: credentials,
+                            nickname: value["nickname"]?.string
+                                ?? credentials["nickname"] ?? platform.name),
+                    for: platform.id)
+        shelvesCache.removeAll()
+    }
+
+    struct QRCode { var key: String; var image: UIImage?; var prompt: String }
+
+    func createQR(_ platform: Platform) async throws -> QRCode {
+        let channels = registration(for: platform)?.value("auth@1", "qrChannels")?.array ?? []
+        let channelID = channels.first?["id"]?.string
+        let value = try await callAuth(platform, "createQr",
+                                       channelID.map { [.string($0)] } ?? [])
+        guard let key = value["key"]?.string else {
+            throw PluginError.host("script", "插件没有返回扫码 key")
+        }
+        var image: UIImage?
+        if let base64 = value["imageBase64"]?.string,
+           let data = Data(base64Encoded: base64) {
+            image = UIImage(data: data)
+        } else if let url = value["url"]?.string {
+            image = Self.qrImage(url)
+        }
+        return QRCode(key: key, image: image,
+                      prompt: value["prompt"]?.string
+                        ?? channels.first?["prompt"]?.string
+                        ?? "用\(platform.name) App 扫码并确认登录")
+    }
+
+    enum QRState { case waiting, scanned, expired, confirmed, error(String) }
+
+    func checkQR(_ platform: Platform, key: String) async throws -> QRState {
+        let value = try await callAuth(platform, "checkLogin", [.string(key)])
+        switch value["status"]?.string {
+        case "scanned": return .scanned
+        case "expired": return .expired
+        case "error": return .error(value["message"]?.string ?? "登录失败")
+        case "confirmed": try confirmLogin(platform, value); return .confirmed
+        default: return .waiting
+        }
+    }
+
+    func cancelQR(_ platform: Platform, key: String) {
+        Task { _ = try? await callAuth(platform, "cancelQr", [.string(key)]) }
+    }
+
+    private func withMarker<T>(_ platform: Platform,
+                               _ body: () async throws -> T) async throws -> T {
+        let marker = SodaPluginLoginMarker(pluginID: platform.pluginID)
+        loginMarkers[platform.pluginID] = marker
+        PluginInterface.shared.register(marker)
+        defer { loginMarkers[platform.pluginID] = nil }
+        return try await body()
+    }
+
+    func webLogin(_ platform: Platform) async throws {
+        try await withMarker(platform) {
+            let value = try await callAuth(platform, "webLogin", [.object([:])], timeout: 600)
+            try confirmLogin(platform, value)
+        }
+    }
+    func sendSMSCode(_ platform: Platform, phone: String) async throws {
+        _ = try await callAuth(platform, "sendSmsCode",
+            [.object(["phone": .string(phone), "countryCode": .string("86")])], timeout: 600)
+    }
+    func smsLogin(_ platform: Platform, phone: String, code: String) async throws {
+        try await withMarker(platform) {
+            let value = try await callAuth(platform, "smsLogin",
+                [.object(["phone": .string(phone), "countryCode": .string("86"),
+                          "code": .string(code)])], timeout: 600)
+            try confirmLogin(platform, value)
+        }
+    }
+    func logout(_ platform: Platform) async {
+        if hasAuth(platform, "logout") { _ = try? await callAuth(platform, "logout") }
+        clearAccount(for: platform.id)
+        shelvesCache.removeAll()
+        rebuild()
+    }
+
+    private static func qrImage(_ text: String) -> UIImage? {
+        let filter = CIFilter(name: "CIQRCodeGenerator")
+        filter?.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter?.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter?.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    // MARK: 歌曲 / 取流
+
+    /// 插件歌曲原始条目，播放时交回插件 getAudioSource 取流。
+    nonisolated(unsafe) static var pluginItems: [String: (String, JSONValue)] = [:]
+
+    static func sodaPlatform(_ id: String) -> Platform {
+        switch id {
+        case "netease": return .netease
+        case "qq": return .qq
+        case "kugou": return .kugou
+        case "qishui": return .qishui
+        case "bodian": return .bodian
+        case "kuwo": return .kuwo
+        case "migu": return .migu
+        default: return .local
+        }
+    }
+
+    static func pluginSong(_ item: JSONValue, platformID: String) -> Song? {
+        guard let title = item["title"]?.string, !title.isEmpty else { return nil }
+        let artists = (item["artists"]?.array ?? [])
+            .compactMap { $0["name"]?.string ?? $0.string }
+            .filter { !$0.isEmpty }.joined(separator: " / ")
+        let rawID = item["id"]?.string ?? ""
+        let song = Song(
+            name: title, artist: artists,
+            album: item["album"]?["name"]?.string ?? item["album"]?.string ?? "",
+            cover: item["coverUrl"]?.string ?? item["coverURL"]?.string,
+            durationMS: Int(item["durationMs"]?.double ?? 0),
+            platform: sodaPlatform(platformID),
+            handle: "plugin:\(platformID):\(rawID)",
+            mediaMid: item["mediaMid"]?.string,
+            numericID: Int(rawID) != nil ? rawID : nil,
+            contentID: item["copyrightId"]?.string ?? item["contentId"]?.string)
+        pluginItems[song.id] = (platformID, item)
+        return song
+    }
+
+    /// 插件取流：最高档优先（master 起），拿不到返回 nil 走 Soda 原生线兜底。
+    func playbackURL(for song: Song) async -> (URL, String)? {
+        await ensureReady()
+        guard let (platformID, item) = Self.pluginItems[song.id],
+              platformID != "applemusic", // DRM 只有试听，走原生跨平台匹配
+              let platform = platform(id: platformID), platform.enabled,
+              registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true,
+              let runtime = runtime(for: platform)
+        else { return nil }
+        let declared = (registration(for: platform)?
+            .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
+        let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
+                     "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
+        let level = order.first { declared.contains($0) } ?? "master"
+        guard let value = try? await runtime.invoke(
+            source: platform.id, capability: "playback.audio@1",
+            member: "getAudioSource", [item, .string(level)], timeout: 20)
+        else { return nil }
+        let text = value["url"]?.string ?? value["address"]?.string
+            ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
+        guard let text, let url = URL(string: text),
+              url.scheme?.hasPrefix("http") == true else { return nil }
+        let token: String
+        switch level {
+        case "master", "atmos_plus", "atmos": token = "master"
+        case "hires", "flac24bit": token = "flac24bit"
+        case "lossless", "flac", "exhigh": token = "flac"
+        case "high", "320k": token = "320k"
+        default: token = "128k"
+        }
+        return (url, token)
+    }
+
+    // MARK: 首页栏目 / 漫游 / 每日（coda.home@1 + recommendations@1）
+
+    struct HomePlaylist: Identifiable {
+        let platformID: String; let title: String
+        let cover: String?; let item: JSONValue
+        var id: String { "\(platformID)-\(item["id"]?.string ?? title)" }
+    }
+    struct HomeShelf: Identifiable {
+        let platformID: String; let platformName: String; let title: String
+        var songs: [Song] = []; var playlists: [HomePlaylist] = []
+        var id: String { "\(platformID)-\(title)" }
+    }
+
+    func recommendedSongs(platformID: String) async -> [Song] {
+        guard let platform = platform(id: platformID), platform.enabled,
+              registration(for: platform)?.has("recommendations@1", "getRecommendedSongs") == true,
+              let runtime = runtime(for: platform),
+              let value = try? await runtime.invoke(
+                source: platform.id, capability: "recommendations@1",
+                member: "getRecommendedSongs", []),
+              let items = value.array
+        else { return [] }
+        return items.compactMap { Self.pluginSong($0, platformID: platformID) }
+    }
+
+    func homeShelves(onlyPlatformID: String? = nil) async -> [HomeShelf] {
+        await ensureReady()
+        if let onlyPlatformID, let cached = shelvesCache[onlyPlatformID],
+           Date().timeIntervalSince(cached.0) < 600, !cached.1.isEmpty {
+            return cached.1
+        }
+        var shelves: [HomeShelf] = []
+        for platform in platforms where platform.enabled
+            && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
+            var mine: [HomeShelf] = []
+            if let registration = registration(for: platform),
+               registration.has("coda.home@1", "getHomeFeed"),
+               let runtime = runtime(for: platform),
+               let feed = try? await runtime.invoke(
+                source: platform.id, capability: "coda.home@1",
+                member: "getHomeFeed", []),
+               let feedObject = feed.object {
+                let blocks = registration.value("coda.home@1", "blocks")?.array ?? []
+                var ordered: [(String, String, String)] = blocks.compactMap { block in
+                    guard let slot = block["slot"]?.string,
+                          let title = block["title"]?.string else { return nil }
+                    return (slot, title, block["layout"]?.string ?? "playlists")
+                }
+                if ordered.isEmpty {
+                    ordered = feedObject.keys.sorted().map { ($0, $0, "songs") }
+                }
+                for (slot, title, layout) in ordered where slot != "radios" {
+                    guard let items = feedObject[slot]?.array, !items.isEmpty else { continue }
+                    var shelf = HomeShelf(platformID: platform.id,
+                                          platformName: platform.shortName, title: title)
+                    if layout == "songs" {
+                        shelf.songs = items.compactMap {
+                            Self.pluginSong($0, platformID: platform.id)
+                        }
+                    } else {
+                        shelf.playlists = items.compactMap { item in
+                            let name = item["title"]?.string ?? item["name"]?.string ?? ""
+                            guard !name.isEmpty else { return nil }
+                            return HomePlaylist(
+                                platformID: platform.id, title: name,
+                                cover: item["coverUrl"]?.string ?? item["coverURL"]?.string,
+                                item: item)
+                        }
+                    }
+                    if !shelf.songs.isEmpty || !shelf.playlists.isEmpty { mine.append(shelf) }
+                }
+            }
+            if mine.isEmpty {
+                let songs = await recommendedSongs(platformID: platform.id)
+                if !songs.isEmpty {
+                    mine.append(HomeShelf(platformID: platform.id,
+                                          platformName: platform.shortName,
+                                          title: "为你推荐", songs: songs))
+                }
+            }
+            shelves += mine
+        }
+        if let onlyPlatformID, !shelves.isEmpty {
+            shelvesCache[onlyPlatformID] = (Date(), shelves)
+        }
+        return shelves
+    }
+
+    func playlistSongs(_ playlist: HomePlaylist) async -> [Song] {
+        guard let platform = platform(id: playlist.platformID),
+              registration(for: platform)?.has("catalog@1", "getPlaylistDetail") == true,
+              let runtime = runtime(for: platform),
+              let value = try? await runtime.invoke(
+                source: platform.id, capability: "catalog@1",
+                member: "getPlaylistDetail", [playlist.item])
+        else { return [] }
+        let items = value["songs"]?.array ?? value["items"]?.array ?? value.array ?? []
+        return items.compactMap { Self.pluginSong($0, platformID: playlist.platformID) }
+    }
+
+    /// 漫游：点开直放。推荐流优先，其次首页栏目歌曲/歌单。
+    func roamingSongs(platformID: String) async -> [Song] {
+        let recommended = await recommendedSongs(platformID: platformID)
+        if !recommended.isEmpty { return recommended }
+        let shelves = await homeShelves(onlyPlatformID: platformID)
+        for shelf in shelves where !shelf.songs.isEmpty { return shelf.songs }
+        for shelf in shelves {
+            for playlist in shelf.playlists {
+                let songs = await playlistSongs(playlist)
+                if !songs.isEmpty { return songs }
+            }
+        }
+        return []
+    }
+
+    /// 每日：进列表自己挑，和漫游不是一回事。栏目「每日」优先，
+    /// 其次按日期轮换栏目歌单（华语优先），再其次推荐歌曲。
+    func dailySongs(platformID: String) async -> [Song] {
+        let shelves = await homeShelves(onlyPlatformID: platformID)
+        func chineseFirst(_ songs: [Song]) -> [Song] {
+            let chinese = songs.filter {
+                ($0.name + $0.artist).unicodeScalars.contains {
+                    (0x4E00...0x9FFF).contains(Int($0.value))
+                }
+            }
+            return chinese.count >= 10 ? chinese : songs
+        }
+        for shelf in shelves where shelf.title.contains("每日")
+            || shelf.title.contains("日推") || shelf.title.lowercased().contains("daily") {
+            if !shelf.songs.isEmpty { return chineseFirst(shelf.songs) }
+            for playlist in shelf.playlists {
+                let songs = await playlistSongs(playlist)
+                if !songs.isEmpty { return chineseFirst(songs) }
+            }
+        }
+        let playlists = shelves.flatMap(\.playlists)
+        if !playlists.isEmpty {
+            let day = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 0
+            for offset in 0..<min(playlists.count, 6) {
+                let songs = await playlistSongs(playlists[(day + offset) % playlists.count])
+                if songs.count >= 10 { return chineseFirst(songs) }
+            }
+        }
+        let shelfSongs = shelves.flatMap(\.songs)
+        if !shelfSongs.isEmpty { return chineseFirst(shelfSongs) }
+        return chineseFirst(await recommendedSongs(platformID: platformID))
+    }
+}
+
+// MARK: - 插件源（锅小洋的 coda 插件源，jsDelivr 镜像 + sha256 校验）
+
+struct SodaPluginSourceEntry: Identifiable {
+    let id: String; let name: String; let version: String
+    let description: String; let url: String; let sha256: String
+}
+
+enum SodaPluginStore {
+    static let defaultSourceURL =
+        "https://raw.githubusercontent.com/GJY1026/coda-plugins/main/index.json"
+
+    static func candidateURLs(for url: URL) -> [URL] {
+        var candidates: [URL] = []
+        if url.host == "raw.githubusercontent.com" {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            if parts.count >= 4 {
+                let path = parts[3...].joined(separator: "/")
+                for host in ["cdn.jsdelivr.net", "fastly.jsdelivr.net"] {
+                    if let mirror = URL(string:
+                        "https://\(host)/gh/\(parts[0])/\(parts[1])@\(parts[2])/\(path)") {
+                        candidates.append(mirror)
+                    }
+                }
+            }
+        }
+        if !candidates.contains(url) { candidates.append(url) }
+        return candidates
+    }
+
+    static func fetchData(from url: URL) async throws -> Data {
+        var lastError: Error?
+        for candidate in candidateURLs(for: url) {
+            do {
+                var request = URLRequest(url: candidate)
+                request.timeoutInterval = 15
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                                 forHTTPHeaderField: "User-Agent")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse,
+                   !(200..<300).contains(http.statusCode) {
+                    throw NSError(domain: "SodaPlugin", code: http.statusCode,
+                        userInfo: [NSLocalizedDescriptionKey:
+                            "\(candidate.host ?? "服务器") 返回 \(http.statusCode)"])
+                }
+                guard !data.isEmpty else {
+                    throw NSError(domain: "SodaPlugin", code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "返回空内容"])
+                }
+                return data
+            } catch { lastError = error }
+        }
+        throw lastError ?? NSError(domain: "SodaPlugin", code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "网络拉不到插件源"])
+    }
+
+    @MainActor
+    static func install(from url: URL, expectedSHA256: String = "") async throws -> String {
+        let data = try await fetchData(from: url)
+        guard data.count > 4, data[0] == 0x50, data[1] == 0x4B else {
+            throw NSError(domain: "SodaPlugin", code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "下载到的不是插件文件"])
+        }
+        if !expectedSHA256.isEmpty {
+            let digest = SHA256.hash(data: data)
+                .map { String(format: "%02x", $0) }.joined()
+            guard digest.lowercased() == expectedSHA256.lowercased() else {
+                throw NSError(domain: "SodaPlugin", code: -4,
+                    userInfo: [NSLocalizedDescriptionKey: "插件文件校验不通过，已丢弃"])
+            }
+        }
+        return try SodaPluginRegistry.shared.installPackage(data: data)
+    }
+
+    static func fetchSourceEntries(from url: URL) async throws -> [SodaPluginSourceEntry] {
+        let data = try await fetchData(from: url)
+        let root = (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let plugins = root["plugins"] as? [[String: Any]] ?? []
+        return plugins.compactMap { item in
+            let id = item["id"] as? String ?? ""
+            let name = item["name"] as? String ?? ""
+            let downloadURL = item["url"] as? String ?? ""
+            guard !name.isEmpty, !downloadURL.isEmpty,
+                  !id.lowercased().contains("spotify"),
+                  !name.lowercased().contains("spotify") else { return nil }
+            return SodaPluginSourceEntry(
+                id: id.isEmpty ? name : id, name: name,
+                version: item["version"] as? String ?? "",
+                description: item["description"] as? String ?? "",
+                url: downloadURL, sha256: item["sha256"] as? String ?? "")
+        }
+    }
+}
