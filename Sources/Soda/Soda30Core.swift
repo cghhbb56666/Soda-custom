@@ -181,6 +181,20 @@ final class SodaFeedbackStore: ObservableObject {
         persist()
     }
 
+    /// 聚合漫游设置页「不喜欢的歌」计数：还没过期的不喜欢 +
+    /// 不再推荐。清除只清这两类，减少歌手保留。
+    var dislikedCount: Int {
+        let now = Date().timeIntervalSince1970
+        return feedback.dislikedUntil.values.filter { $0 > now }.count
+            + feedback.neverIDs.count
+    }
+
+    func clearDisliked() {
+        feedback.dislikedUntil = [:]
+        feedback.neverIDs = []
+        persist()
+    }
+
     var blockedCount: Int {
         return feedback.neverIDs.count + feedback.dislikedUntil.count + feedback.reducedArtists.count
     }

@@ -695,9 +695,16 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     /// 把一批歌过滤英文、去重后并入结果，凑够 target 首为止。
+    /// 漫游过滤英文歌开关（聚合漫游设置页，默认开）：关掉就
+    /// 不再屏蔽英文歌，各平台漫游/每日/聚合漫游一起生效。
+    static var filterEnglishSongs: Bool {
+        UserDefaults.standard.object(
+            forKey: "soda.roaming.filterEnglish") as? Bool ?? true
+    }
+
     static func collectNonEnglish(_ songs: [Song], into result: inout [Song],
                                   seen: inout Set<String>, target: Int) {
-        for song in nonEnglishSongs(songs) {
+        for song in (filterEnglishSongs ? nonEnglishSongs(songs) : songs) {
             if result.count >= target { return }
             let key = (song.name + "|" + song.artist).lowercased()
             if seen.insert(key).inserted { result.append(song) }
@@ -717,7 +724,8 @@ final class SodaPluginRegistry: ObservableObject {
     /// 从首页栏目歌曲 + 歌单里补非英文歌，直到凑够 target。
     func supplementNonEnglish(platformID: String, into result: inout [Song],
                               seen: inout Set<String>, target: Int) async {
-        if result.count >= target { return }
+        // 没开英文过滤就不用补中文歌，列表少就少。
+        if result.count >= target || !Self.filterEnglishSongs { return }
         let shelves = await homeShelves(onlyPlatformID: platformID)
         for shelf in shelves {
             Self.collectNonEnglish(shelf.songs, into: &result, seen: &seen, target: target)

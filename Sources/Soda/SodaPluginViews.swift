@@ -50,6 +50,14 @@ struct CodaCardsSection: View {
     @State private var aggregateExcluded: Set<String> =
         Set(UserDefaults.standard.stringArray(
             forKey: "soda.aggregateExcluded") ?? [])
+    // 聚合漫游设置（照正常版 Beans/Coda 那页，2026-12-22 用户截图）：
+    // 每平台推荐来源（智能漫游/每日推荐）、过滤英文歌开关。
+    @State private var aggregateSourceByID: [String: String] =
+        UserDefaults.standard.dictionary(
+            forKey: "soda.aggregateSourceByID") as? [String: String] ?? [:]
+    @AppStorage("soda.roaming.filterEnglish")
+    private var roamingFilterEnglish = true
+    @ObservedObject private var feedbackStore = SodaFeedbackStore.shared
 
     private struct DailyList: Identifiable {
         let id = UUID(); let title: String; let songs: [Song]
@@ -279,7 +287,9 @@ struct CodaCardsSection: View {
             guard busyCard == nil else { return }
             busyCard = "roam-\(platform.id)"
             Task {
-                let songs = await registry.roamingSongs(platformID: platform.id)
+                let songs = feedbackStore.feedback.filterSongs(
+                    await registry.roamingSongs(platformID: platform.id),
+                    now: Date())
                 busyCard = nil
                 if let first = songs.first {
                     player.play(first, in: songs)
@@ -318,21 +328,29 @@ struct CodaCardsSection: View {
         enabled.filter { !aggregateExcluded.contains($0.id) }
     }
 
-    private func startAggregateRoaming() {
+    /// append=false 立即开始/换一批（替换队列），true 续播一批
+    /// （追加到当前队列后面，不打断正在播的歌）。每平台按设置页
+    /// 选的推荐来源取歌：智能漫游走漫游流，每日推荐走每日。
+    private func startAggregateRoaming(append: Bool = false) {
         guard busyCard == nil else { return }
         let platforms = aggregatePlatforms
         guard !platforms.isEmpty else {
             message = "聚合漫游的平台都关了，点最右边按钮打开至少一个"
             return
         }
+        let sourceByID = aggregateSourceByID
         busyCard = "aggregate-roam"
         Task {
             let perPlatform = await withTaskGroup(
                 of: (Int, [Song]).self) { group in
                 for (index, platform) in platforms.enumerated() {
                     group.addTask {
-                        (index, await registry.roamingSongs(
-                            platformID: platform.id))
+                        let songs = sourceByID[platform.id] == "daily"
+                            ? await registry.dailySongs(
+                                platformID: platform.id)
+                            : await registry.roamingSongs(
+                                platformID: platform.id)
+                        return (index, songs)
                     }
                 }
                 var collected: [[Song]] =
@@ -362,13 +380,45 @@ struct CodaCardsSection: View {
                 }
                 round += 1
             }
+            // 不喜欢的歌不进聚合漫游（设置页可清除记录）。
+            mixed = feedbackStore.feedback.filterSongs(mixed, now: Date())
             busyCard = nil
-            if let first = mixed.first {
-                player.play(first, in: mixed)
-            } else {
+            guard !mixed.isEmpty else {
                 message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
+                return
+            }
+            if append, !player.queue.isEmpty {
+                let existing = Set(player.queue.map {
+                    $0.name.lowercased() + "|" + $0.artist.lowercased()
+                })
+                let extra = mixed.filter {
+                    !existing.contains($0.name.lowercased() + "|"
+                                       + $0.artist.lowercased())
+                }
+                if extra.isEmpty {
+                    message = "这一批和队列里重复了，再点一次续播"
+                } else {
+                    player.setQueue(player.queue + extra,
+                                    source: "aggregate-roam")
+                    message = "已续播一批 \(extra.count) 首"
+                }
+            } else if let first = mixed.first {
+                showAggregateSettings = false
+                player.play(first, in: mixed, source: "aggregate-roam")
             }
         }
+    }
+
+    private func aggregateSourceTitle(_ platformID: String) -> String {
+        aggregateSourceByID[platformID] == "daily"
+            ? "每日推荐" : "智能漫游（推荐）"
+    }
+
+    private func saveAggregateSettings() {
+        UserDefaults.standard.set(
+            Array(aggregateExcluded), forKey: "soda.aggregateExcluded")
+        UserDefaults.standard.set(
+            aggregateSourceByID, forKey: "soda.aggregateSourceByID")
     }
 
     // 照 Coda：点横幅主体直接播放，最右边按钮进设置页。
@@ -430,49 +480,222 @@ struct CodaCardsSection: View {
                 .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
         }
         .sheet(isPresented: $showAggregateSettings) {
-            NavigationStack {
-                List {
-                    Section {
-                        ForEach(enabled) { platform in
-                            Toggle(platform.name, isOn: Binding(
-                                get: { !aggregateExcluded.contains(platform.id) },
-                                set: { on in
-                                    if on {
-                                        aggregateExcluded.remove(platform.id)
+            aggregateSettingsSheet
+        }
+    }
+
+    // 聚合漫游设置页照正常版（Beans/Coda）：不只是平台开关，还有
+    // 立即开始/续播一批、过滤英文歌、不喜欢记录、换一批、每平台
+    // 登录状态与推荐来源（2026-12-22 用户截图指出只有开关）。
+    private var aggregateSettingsSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("把所有已启用音乐平台的私人 FM、每日推荐与猜你喜欢自动去重混合，一键开启全平台随机电台。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 12) {
+                            Button { startAggregateRoaming() } label: {
+                                HStack(spacing: 8) {
+                                    if busyCard == "aggregate-roam" {
+                                        ProgressView().tint(.white)
                                     } else {
-                                        aggregateExcluded.insert(platform.id)
+                                        Image(systemName: "play.fill")
                                     }
-                                    UserDefaults.standard.set(
-                                        Array(aggregateExcluded),
-                                        forKey: "soda.aggregateExcluded")
-                                }))
+                                    Text(busyCard == "aggregate-roam"
+                                         ? "正在开启…" : "立即开始聚合漫游")
+                                        .font(.headline)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 15)
+                                .background(sodaColor, in: RoundedRectangle(
+                                    cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busyCard == "aggregate-roam"
+                                      || aggregatePlatforms.isEmpty)
+
+                            Button {
+                                startAggregateRoaming(append: true)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "plus.circle")
+                                    Text("续播一批").font(.headline)
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 15)
+                                .background(Color.primary.opacity(0.08),
+                                            in: RoundedRectangle(
+                                                cornerRadius: 14,
+                                                style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(busyCard == "aggregate-roam"
+                                      || aggregatePlatforms.isEmpty)
                         }
-                    } header: {
-                        Text("参与聚合漫游的平台")
-                    } footer: {
-                        Text("顺序跟插件页拖动排序走；关掉的平台不进聚合漫游。")
                     }
-                    Section {
-                        Button {
-                            showAggregateSettings = false
-                            startAggregateRoaming()
-                        } label: {
-                            Label("立即开始", systemImage: "play.fill")
+                    .padding(16)
+                    .background(Color.primary.opacity(0.045),
+                                in: RoundedRectangle(cornerRadius: 20,
+                                                     style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 12) {
+                        Toggle(isOn: $roamingFilterEnglish) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("漫游过滤英文歌")
+                                Text("开启后各平台漫游和聚合漫游只推中文歌")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        .disabled(aggregatePlatforms.isEmpty
-                                  || busyCard == "aggregate-roam")
+                        .tint(sodaColor)
+                        Divider()
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("不喜欢的歌：\(feedbackStore.dislikedCount) 首")
+                                Text("播放页更多菜单点「不喜欢这首」，漫游少推")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("清除记录") {
+                                feedbackStore.clearDisliked()
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(sodaColor)
+                            .disabled(feedbackStore.dislikedCount == 0)
+                        }
+                        Divider()
+                        Button { startAggregateRoaming() } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName:
+                                        "arrow.triangle.2.circlepath")
+                                Text("换一批重新漫游")
+                                    .font(.subheadline.weight(.bold))
+                            }
+                            .foregroundStyle(sodaColor)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(sodaColor.opacity(0.10),
+                                        in: RoundedRectangle(
+                                            cornerRadius: 12,
+                                            style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(busyCard == "aggregate-roam"
+                                  || aggregatePlatforms.isEmpty)
                     }
+                    .padding(16)
+                    .background(Color.primary.opacity(0.045),
+                                in: RoundedRectangle(cornerRadius: 20,
+                                                     style: .continuous))
+
+                    Text("参与漫游的平台与模式")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(.secondary)
+
+                    VStack(spacing: 0) {
+                        ForEach(Array(enabled.enumerated()),
+                                id: \.element.id) { index, platform in
+                            aggregatePlatformRow(platform)
+                            if index < enabled.count - 1 {
+                                Divider().padding(.leading, 16)
+                            }
+                        }
+                    }
+                    .background(Color.primary.opacity(0.045),
+                                in: RoundedRectangle(cornerRadius: 20,
+                                                     style: .continuous))
+
+                    Text("顺序跟插件页拖动排序走；关掉的平台不进聚合漫游。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .navigationTitle("聚合漫游")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showAggregateSettings = false }
-                    }
+                .padding(16)
+            }
+            .navigationTitle("跨平台聚合漫游")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { showAggregateSettings = false }
+                        .foregroundStyle(sodaColor)
                 }
             }
-            .presentationDetents([.medium, .large])
         }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func aggregatePlatformRow(
+        _ platform: SodaPluginRegistry.Platform
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(platform.name).font(.headline)
+                    Text(platform.nickname == nil ? "未登录" : "已登录")
+                        .font(.subheadline)
+                        .foregroundStyle(platform.nickname == nil
+                                         ? Color.secondary : Color.green)
+                }
+                Text("推荐来源")
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            VStack(alignment: .trailing, spacing: 10) {
+                Toggle("", isOn: Binding(
+                    get: { !aggregateExcluded.contains(platform.id) },
+                    set: { on in
+                        if on {
+                            aggregateExcluded.remove(platform.id)
+                        } else {
+                            aggregateExcluded.insert(platform.id)
+                        }
+                        saveAggregateSettings()
+                    }))
+                .labelsHidden()
+                .tint(sodaColor)
+                Menu {
+                    Button {
+                        aggregateSourceByID[platform.id] = "smart"
+                        saveAggregateSettings()
+                    } label: {
+                        if aggregateSourceByID[platform.id] != "daily" {
+                            Label("智能漫游（推荐）",
+                                  systemImage: "checkmark")
+                        } else {
+                            Text("智能漫游（推荐）")
+                        }
+                    }
+                    Button {
+                        aggregateSourceByID[platform.id] = "daily"
+                        saveAggregateSettings()
+                    } label: {
+                        if aggregateSourceByID[platform.id] == "daily" {
+                            Label("每日推荐", systemImage: "checkmark")
+                        } else {
+                            Text("每日推荐")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(aggregateSourceTitle(platform.id))
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(sodaColor)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
     }
 
     // MARK: 汽水听歌模式（只留 6 个，居中 3×2，随封面变色）
