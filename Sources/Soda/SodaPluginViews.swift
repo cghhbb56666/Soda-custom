@@ -200,16 +200,9 @@ struct CodaCardsSection: View {
         ]
         return VStack(alignment: .leading, spacing: SodaSpacing.md) {
             SodaSectionHeader(title: "汽水听歌模式", subtitle: "点一个直接播")
-            ZStack {
-                if let cover = player.current?.cover, let url = URL(string: cover) {
-                    CoverImage(cover: cover)
-                        .frame(maxWidth: .infinity, minHeight: 150)
-                        .clipped().blur(radius: 28).opacity(0.75)
-                } else {
-                    LinearGradient(colors: [sodaColor, sodaColor.opacity(0.5)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(),
+            // 封面只作背景层（.background），不参与定高；否则方形封面会把
+            // 整个区块撑成正方形，按钮挤在中间、上下大片空白（build 154 实测）。
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(),
                         spacing: SodaSpacing.md), count: 3),
                     spacing: SodaSpacing.md) {
                     ForEach(modes, id: \.0) { mode in
@@ -247,7 +240,19 @@ struct CodaCardsSection: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(SodaSpacing.lg)
+            .padding(SodaSpacing.lg)
+            .frame(maxWidth: .infinity)
+            .background {
+                ZStack {
+                    if let cover = player.current?.cover, !cover.isEmpty {
+                        CoverImage(cover: cover)
+                            .blur(radius: 28).opacity(0.8)
+                    } else {
+                        LinearGradient(colors: [sodaColor, sodaColor.opacity(0.5)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                    }
+                    Color.black.opacity(0.18)
+                }
             }
             .clipShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
         }
