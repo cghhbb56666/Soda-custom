@@ -618,6 +618,7 @@ struct SodaNowView: View {
             PlayerView()
                 .environmentObject(player)
                 .environmentObject(library)
+                .modifier(PlayerPresentationBackground())
         }
     }
 

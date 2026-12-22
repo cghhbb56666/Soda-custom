@@ -505,6 +505,7 @@ struct SodaRadioView: View {
             PlayerView()
                 .environmentObject(player)
                 .environmentObject(library)
+                .modifier(PlayerPresentationBackground())
         }
     }
 

@@ -326,6 +326,11 @@ struct PlayerView: View {
     // not a request to leave the page.
     @State private var scrubGestureActive = false
     @State private var scrubGestureEndedAt: Date?
+    // 照 Coda 退出播放页（用户 2026-12-22 澄清）：从左向右滑，
+    // 整页跟手往右移、露出底下的首页，松手过阈值滑出屏幕，
+    // 没过就弹回去。以前只有松手过阈值才关，页面不动，不顺手。
+    @State private var exitDragX: CGFloat = 0
+    @State private var exitDismissing = false
     @State private var bounceScale: CGFloat = 1
     @State private var breathScale: CGFloat = 1
     @State private var artistHit: ArtistHit?
@@ -387,30 +392,29 @@ struct PlayerView: View {
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            // 照 Coda：顶部小横条提示下拉退出，点它也关。
-            .overlay(alignment: .top) {
-                Capsule()
-                    .fill(.white.opacity(0.52))
-                    .frame(width: 60, height: 5)
-                    .padding(.top, 8)
-                    .frame(width: 180, height: 44, alignment: .top)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismiss() }
-                    .accessibilityLabel("下拉关闭播放页")
+            .overlay(alignment: .leading) {
+                // 右滑时左边缘一道阴影，和底下首页分开
+                // （用渐变不用 shadow，免得整页重绘卡顿）。
+                if exitDragX > 0 {
+                    LinearGradient(
+                        colors: [.black.opacity(0.28), .clear],
+                        startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 24)
+                        .allowsHitTesting(false)
+                }
             }
+            .offset(x: exitDragX)
             // The close swipe covers the page but never starts in
             // the bottom controls: dragging the progress bar (or the
             // volume slider) rightward used to close the player.
-            // iOS 18+ 下拉退出交给系统缩放转场跟手处理，这里只留
-            // 右滑关闭，免得两个手势打架；旧系统才用阈值下拉。
             .simultaneousGesture(dismissDrag(
+                pageWidth: geo.size.width,
                 pageHeight: geo.size.height,
                 excludedBottomHeight: (panel == .lyrics
                     ? metrics.controlsHeight : metrics.utilityHeight) + 32,
-                allowDown: {
-                    if #available(iOS 18.0, *) { return false }
-                    return panel == .lyrics && !showLyrics
-                }()))
+                // Down-swipe closes only from the cover state; in
+                // lyrics/queue/comments a downward drag is scroll.
+                allowDown: panel == .lyrics && !showLyrics))
         }
         // Player controls are white on the deepened theme backdrop,
         // whatever the theme's own text colour is.
@@ -805,28 +809,72 @@ struct PlayerView: View {
         .foregroundStyle(.white)
     }
 
-    private func dismissDrag(pageHeight: CGFloat = 0,
+    private func dismissDrag(pageWidth: CGFloat = 0,
+                             pageHeight: CGFloat = 0,
                              excludedBottomHeight: CGFloat = 0,
                              allowDown: Bool = true) -> some Gesture {
-        DragGesture(minimumDistance: 24).onEnded { value in
-            // A drag that started on the progress bar is a scrub,
-            // however far right it travelled. The end timestamp
-            // covers the case where the scrubber reports its end
-            // before this gesture does.
-            if scrubGestureActive { return }
+        // 右滑跟手（照 Coda）：拖动中整页 1:1 跟着手指往右，
+        // 松手滑过约 1/4 屏宽或快速右甩就滑出屏幕退出，
+        // 不够就弹回原位。竖直方向占主导时不接管，歌词照常滚。
+        func excluded(_ value: DragGesture.Value) -> Bool {
+            if scrubGestureActive { return true }
             if let endedAt = scrubGestureEndedAt,
-               Date().timeIntervalSince(endedAt) < 0.6 { return }
+               Date().timeIntervalSince(endedAt) < 0.6 { return true }
             if excludedBottomHeight > 0, pageHeight > 0,
                value.startLocation.y >= pageHeight - excludedBottomHeight {
-                return
+                return true
             }
-            let w = value.translation.width, h = value.translation.height
-            // Swipe down or swipe right (rightward-dominant) closes
-            // the player page; vertical lyric scrolling keeps its
-            // own gesture via simultaneous use, and the scrubber is
-            // excluded above.
-            if (allowDown && h > 90 && h > abs(w)) || (w > 80 && w > abs(h) * 1.5) { dismiss() }
+            return false
         }
+        return DragGesture(minimumDistance: 10)
+            .onChanged { value in
+                guard !exitDismissing, !excluded(value) else { return }
+                let w = value.translation.width
+                let h = value.translation.height
+                if w > 0, w > abs(h) * 1.2 {
+                    exitDragX = w
+                } else if exitDragX != 0, w <= 0 {
+                    exitDragX = 0
+                }
+            }
+            .onEnded { value in
+                // A drag that started on the progress bar is a scrub,
+                // however far right it travelled (see excluded()).
+                if excluded(value) {
+                    if exitDragX != 0 {
+                        withAnimation(.spring(response: 0.32,
+                                              dampingFraction: 0.86)) {
+                            exitDragX = 0
+                        }
+                    }
+                    return
+                }
+                let w = value.translation.width, h = value.translation.height
+                let width = pageWidth > 0
+                    ? pageWidth : UIScreen.main.bounds.width
+                let flick = value.predictedEndTranslation.width
+                if w > 0, w > abs(h) * 1.2,
+                   (w > max(80, width * 0.25) || flick > width * 0.6) {
+                    // 先把整页滑出屏幕再无动画关掉 cover，
+                    // 不然系统还会再播一遍下滑关闭动画。
+                    exitDismissing = true
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        exitDragX = width + 40
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.23) {
+                        var transaction = Transaction()
+                        transaction.disablesAnimations = true
+                        withTransaction(transaction) { dismiss() }
+                    }
+                } else if allowDown, h > 90, h > abs(w), exitDragX == 0 {
+                    dismiss()
+                } else if exitDragX != 0 {
+                    withAnimation(.spring(response: 0.32,
+                                          dampingFraction: 0.86)) {
+                        exitDragX = 0
+                    }
+                }
+            }
     }
 
     private func noteScrubGesture(active: Bool) {

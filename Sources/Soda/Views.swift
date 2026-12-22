@@ -344,10 +344,8 @@ struct CoverImage: View {
 struct MiniPlayerAccessory: ViewModifier {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
-    // 照 Coda 的播放页进出（用户 2026-12-22 要求）：iOS 18+ 系统缩放
-    // 转场，播放页从底部小播放条放大打开，下拉跟手缩回去退出；
-    // 以前是整页盖上来、松手过阈值才关，不顺手。
-    @Namespace private var playerTransition
+    // 播放页退出照 Coda（用户 2026-12-22 澄清）：从左向右滑、
+    // 整页跟手右移露出首页，所以 cover 背景要透明。
     // Reference behaviour: attach the accessory only while a track is
     // loaded. Leaving tabViewBottomAccessory on with empty content still
     // renders an empty translucent platter above the tab bar when idle,
@@ -360,12 +358,10 @@ struct MiniPlayerAccessory: ViewModifier {
                 if #available(iOS 26.0, *) {
                     content.tabViewBottomAccessory {
                         InlineAwareMiniPlayer { showPlayer = true }
-                            .modifier(PlayerZoomSource(namespace: playerTransition))
                     }
                 } else {
                     content.safeAreaInset(edge: .bottom) {
                         MiniPlayer { showPlayer = true }
-                            .modifier(PlayerZoomSource(namespace: playerTransition))
                             .padding(.bottom, 52)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -375,24 +371,17 @@ struct MiniPlayerAccessory: ViewModifier {
             }
         }
         .fullScreenCover(isPresented: $showPlayer) {
-            if #available(iOS 18.0, *) {
-                PlayerView()
-                    .navigationTransition(.zoom(
-                        sourceID: "soda.player", in: playerTransition))
-                    .presentationBackground(.clear)
-            } else {
-                PlayerView()
-            }
+            PlayerView().modifier(PlayerPresentationBackground())
         }
     }
 }
 
-private struct PlayerZoomSource: ViewModifier {
-    let namespace: Namespace.ID
+/// 播放页右滑退出时露出底下的页面，cover 背景必须透明。
+struct PlayerPresentationBackground: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content.matchedTransitionSource(id: "soda.player", in: namespace)
+        if #available(iOS 16.4, *) {
+            content.presentationBackground(.clear)
         } else {
             content
         }
