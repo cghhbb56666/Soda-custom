@@ -56,7 +56,7 @@ struct ContentView: View {
             Button("好", role: .cancel) { player.error = nil }
         } message: { Text(player.error ?? "") }
         .alert("该备份歌单了", isPresented: $showBackupReminder) {
-            Button("去我的导出") { selectedTab = 4 }
+            Button("去我的导出") { selectedTab = 3 }
             Button("稍后", role: .cancel) {}
         } message: { Text("已经一个月没导出歌单数据了，导出一份存好，换手机也不丢。在我的 → 通用里导出。") }
         .onAppear {
@@ -100,18 +100,16 @@ struct ContentView: View {
             TabView(selection: $selectedTab) {
                 Tab("漫游", systemImage: "dot.radiowaves.left.and.right", value: 0) { offlineAware { CodaRecommendView() }.adaptiveContent() }
                 Tab("搜索", systemImage: "magnifyingglass", value: 1) { offlineAware { SearchView() }.adaptiveContent() }
-                Tab("Soda", systemImage: "music.note", value: 2) { SodaHomeView().adaptiveContent() }
-                Tab("资料库", systemImage: "music.note.list", value: 3) { LibraryView().adaptiveContent() }
-                Tab("我的", systemImage: "person.crop.circle", value: 4) { SettingsView().adaptiveContent() }
+                Tab("资料库", systemImage: "music.note.list", value: 2) { LibraryView().adaptiveContent() }
+                Tab("我的", systemImage: "person.crop.circle", value: 3) { SettingsView().adaptiveContent() }
             }
             .tabBarMinimizeBehavior(.onScrollDown)
         } else {
             TabView(selection: $selectedTab) {
                 offlineAware { CodaRecommendView() }.adaptiveContent().tabItem { Label("漫游", systemImage: "dot.radiowaves.left.and.right") }.tag(0)
                 offlineAware { SearchView() }.adaptiveContent().tabItem { Label("搜索", systemImage: "magnifyingglass") }.tag(1)
-                SodaHomeView().adaptiveContent().tabItem { Label("Soda", systemImage: "music.note") }.tag(2)
-                LibraryView().adaptiveContent().tabItem { Label("资料库", systemImage: "music.note.list") }.tag(3)
-                SettingsView().adaptiveContent().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(4)
+                LibraryView().adaptiveContent().tabItem { Label("资料库", systemImage: "music.note.list") }.tag(2)
+                SettingsView().adaptiveContent().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(3)
             }
         }
     }
