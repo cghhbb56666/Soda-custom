@@ -53,6 +53,7 @@ struct CodaCardsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
             featuredSection
+            if !enabled.isEmpty { aggregateRoamingBanner }
             if hasQishui { qishuiModesSection }
             shelvesSection
         }
@@ -251,6 +252,101 @@ struct CodaCardsSection: View {
                 }
             }
         }
+    }
+
+    // MARK: 跨平台聚合漫游（照 Coda 精选卡片下面那条横幅）
+    // 点开把各启用平台的漫游并行拉回来，去重后按平台顺序交错连播；
+    // 平台范围和顺序跟插件页的启用/拖动排序走，不另设配置。
+
+    private var aggregateRoamingBanner: some View {
+        Button {
+            guard busyCard == nil else { return }
+            busyCard = "aggregate-roam"
+            Task {
+                let platforms = enabled
+                let perPlatform = await withTaskGroup(
+                    of: (Int, [Song]).self) { group in
+                    for (index, platform) in platforms.enumerated() {
+                        group.addTask {
+                            (index, await registry.roamingSongs(
+                                platformID: platform.id))
+                        }
+                    }
+                    var collected: [[Song]] =
+                        Array(repeating: [], count: platforms.count)
+                    for await (index, songs) in group {
+                        collected[index] = songs
+                    }
+                    return collected
+                }
+                // 交错：每轮各平台取一首，同一首歌（歌名+歌手）只留第一次。
+                var mixed: [Song] = []
+                var seen = Set<String>()
+                var round = 0
+                while mixed.count < 60 {
+                    var added = false
+                    for songs in perPlatform where round < songs.count {
+                        let song = songs[round]
+                        let key = song.name.lowercased() + "|"
+                            + song.artist.lowercased()
+                        if seen.insert(key).inserted {
+                            mixed.append(song)
+                            added = true
+                        }
+                    }
+                    if !added && perPlatform.allSatisfy({ round >= $0.count }) {
+                        break
+                    }
+                    round += 1
+                }
+                busyCard = nil
+                if let first = mixed.first {
+                    player.play(first, in: mixed)
+                } else {
+                    message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
+                }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(LinearGradient(
+                            colors: [sodaColor, Color.purple.opacity(0.85)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing))
+                        .frame(width: 44, height: 44)
+                    if busyCard == "aggregate-roam" {
+                        ProgressView().tint(.white).scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("跨平台聚合漫游")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    Text("融合 \(enabled.map(\.shortName).joined(separator: "/")) 推荐池，去重交错连播")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(Color.primary.opacity(0.055),
+                        in: RoundedRectangle(cornerRadius: 16,
+                                             style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busyCard == "aggregate-roam")
     }
 
     // MARK: 汽水听歌模式（只留 6 个，居中 3×2，随封面变色）

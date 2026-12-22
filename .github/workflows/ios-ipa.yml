@@ -17,7 +17,7 @@ jobs:
           test -n "$APP_PATH"
           test -f "$APP_PATH/AppIcon60x60@2x.png"
           test ! -d "$APP_PATH/PlugIns"
-          APP_PATH="$APP_PATH" python3 -c 'import os,plistlib; app=os.environ["APP_PATH"]; pl=plistlib.load(open(app+"/Info.plist","rb")); assert pl.get("CFBundleDisplayName")=="Soda"; assert pl.get("CFBundleIdentifier")=="com.haostudio.soda"; assert pl.get("CFBundleVersion")=="162"; assert pl.get("MinimumOSVersion")=="16.0"; assert pl.get("CFBundleShortVersionString")=="0.1.0"; print("Soda identity OK")'
+          APP_PATH="$APP_PATH" python3 -c 'import os,plistlib; app=os.environ["APP_PATH"]; pl=plistlib.load(open(app+"/Info.plist","rb")); assert pl.get("CFBundleDisplayName")=="Soda"; assert pl.get("CFBundleIdentifier")=="com.haostudio.soda"; assert pl.get("CFBundleVersion")=="163"; assert pl.get("MinimumOSVersion")=="16.0"; assert pl.get("CFBundleShortVersionString")=="0.1.0"; print("Soda identity OK")'
           rm -rf Payload Soda.ipa
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
@@ -28,7 +28,7 @@ jobs:
           cat Soda.ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: Soda-0.1.0-build162
+          name: Soda-0.1.0-build163
           path: |
             Soda.ipa
             Soda.ipa.sha256
