@@ -54,7 +54,7 @@ UIApplication.shared.open(url)
     }
 
     func toast(_ text: String, plugin: PluginManifest) {
-        ToastCenter.shared.show("\(plugin.name.localized)：\(text.prefix(200))")
+        _ = text // Soda 不弹插件 toast
     }
 
     func pickFile(types: [String], plugin: PluginManifest) async throws -> URL? {
