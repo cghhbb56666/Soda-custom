@@ -6,6 +6,8 @@ import CryptoKit
 // 装哪个平台插件，首页卡片/栏目与登录入口就出现哪个；
 // 插件运行时为 Coda 官方插件核心（PluginCore，AGPL-3.0）。
 // Spotify 按用户要求不加。取流最高档优先，不降音质。
+typealias SodaPlatformKind = Platform
+
 @MainActor
 final class SodaPluginRegistry: ObservableObject {
     static let shared = SodaPluginRegistry()
@@ -324,7 +326,7 @@ final class SodaPluginRegistry: ObservableObject {
     /// 插件歌曲原始条目，播放时交回插件 getAudioSource 取流。
     nonisolated(unsafe) static var pluginItems: [String: (String, JSONValue)] = [:]
 
-    static func sodaPlatform(_ id: String) -> Platform {
+    static func sodaPlatform(_ id: String) -> SodaPlatformKind {
         switch id {
         case "netease": return .netease
         case "qq": return .qq
