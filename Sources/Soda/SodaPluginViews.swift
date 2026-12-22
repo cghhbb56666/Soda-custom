@@ -848,6 +848,7 @@ struct SodaPluginSourcePage: View {
 
     var body: some View {
         List {
+            if let status { Section { Text(status).font(.subheadline) } }
             Section("锅小洋的 coda 插件源") {
                 if loading && entries.isEmpty {
                     HStack { ProgressView(); Text("正在加载插件源…") }
@@ -872,7 +873,6 @@ struct SodaPluginSourcePage: View {
                     }
                 }
             }
-            if let status { Section { Text(status).font(.subheadline) } }
         }
         .navigationTitle("插件源")
         .navigationBarTitleDisplayMode(.inline)
@@ -1085,7 +1085,11 @@ struct SodaPluginLoginSheet: View {
                             case .scanned: status = "已扫码，在手机上确认登录"
                             case .expired: status = "二维码过期，点刷新"; return
                             case .confirmed: status = "登录成功"; dismiss(); return
-                            case .error(let message): status = message; return
+                            case .error(let message):
+                                status = message.contains("tv") || message.contains("TV")
+                                    ? "扫码失败（TV 通道）：先去插件源把咪咕插件更新到最新，再回来扫；或用下面短信验证码登录"
+                                    : message
+                                return
                             }
                         } catch {
                             status = "检查登录失败：\(error.localizedDescription)"

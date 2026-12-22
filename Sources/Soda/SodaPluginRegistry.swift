@@ -852,28 +852,33 @@ enum SodaPluginStore {
         return candidates
     }
 
+    /// 只下这一个地址，不展开镜像（install 逐个候选校验时用，
+    /// 否则 raw 地址又会展开回镜像、永远下到旧版）。
+    static func fetchSingle(_ candidate: URL) async throws -> Data {
+        var request = URLRequest(url: candidate)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            throw NSError(domain: "SodaPlugin", code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey:
+                    "\(candidate.host ?? "服务器") 返回 \(http.statusCode)"])
+        }
+        guard !data.isEmpty else {
+            throw NSError(domain: "SodaPlugin", code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "返回空内容"])
+        }
+        return data
+    }
+
     static func fetchData(from url: URL) async throws -> Data {
         var lastError: Error?
         for candidate in candidateURLs(for: url) {
-            do {
-                var request = URLRequest(url: candidate)
-                request.timeoutInterval = 15
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                                 forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                if let http = response as? HTTPURLResponse,
-                   !(200..<300).contains(http.statusCode) {
-                    throw NSError(domain: "SodaPlugin", code: http.statusCode,
-                        userInfo: [NSLocalizedDescriptionKey:
-                            "\(candidate.host ?? "服务器") 返回 \(http.statusCode)"])
-                }
-                guard !data.isEmpty else {
-                    throw NSError(domain: "SodaPlugin", code: -2,
-                        userInfo: [NSLocalizedDescriptionKey: "返回空内容"])
-                }
-                return data
-            } catch { lastError = error }
+            do { return try await fetchSingle(candidate) }
+            catch { lastError = error }
         }
         throw lastError ?? NSError(domain: "SodaPlugin", code: -1,
             userInfo: [NSLocalizedDescriptionKey: "网络拉不到插件源"])
@@ -881,20 +886,32 @@ enum SodaPluginStore {
 
     @MainActor
     static func install(from url: URL, expectedSHA256: String = "") async throws -> String {
-        let data = try await fetchData(from: url)
-        guard data.count > 4, data[0] == 0x50, data[1] == 0x4B else {
-            throw NSError(domain: "SodaPlugin", code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "下载到的不是插件文件"])
+        // 逐个候选地址下、逐个校验：jsDelivr 镜像缓存可能还是旧版插件，
+        // 索引已是新版时 sha 对不上就直接失败——有更新却更新不了
+        // （2026-12-22 实测 Apple Music）。镜像校验不过就换下一个地址，
+        // 直到 raw 原址，都不过才报错。
+        var lastError: Error?
+        for candidate in candidateURLs(for: url) {
+            do {
+                let data = try await fetchSingle(candidate)
+                guard data.count > 4, data[0] == 0x50, data[1] == 0x4B else {
+                    throw NSError(domain: "SodaPlugin", code: -3,
+                        userInfo: [NSLocalizedDescriptionKey: "下载到的不是插件文件"])
+                }
+                if !expectedSHA256.isEmpty {
+                    let digest = SHA256.hash(data: data)
+                        .map { String(format: "%02x", $0) }.joined()
+                    guard digest.lowercased() == expectedSHA256.lowercased() else {
+                        throw NSError(domain: "SodaPlugin", code: -4,
+                            userInfo: [NSLocalizedDescriptionKey:
+                                "插件文件校验不通过（\(candidate.host ?? "镜像") 还是旧版），已换地址重试"])
+                    }
+                }
+                return try SodaPluginRegistry.shared.installPackage(data: data)
+            } catch { lastError = error }
         }
-        if !expectedSHA256.isEmpty {
-            let digest = SHA256.hash(data: data)
-                .map { String(format: "%02x", $0) }.joined()
-            guard digest.lowercased() == expectedSHA256.lowercased() else {
-                throw NSError(domain: "SodaPlugin", code: -4,
-                    userInfo: [NSLocalizedDescriptionKey: "插件文件校验不通过，已丢弃"])
-            }
-        }
-        return try SodaPluginRegistry.shared.installPackage(data: data)
+        throw lastError ?? NSError(domain: "SodaPlugin", code: -1,
+            userInfo: [NSLocalizedDescriptionKey: "插件下载失败"])
     }
 
     static func fetchSourceEntries(from url: URL) async throws -> [SodaPluginSourceEntry] {
