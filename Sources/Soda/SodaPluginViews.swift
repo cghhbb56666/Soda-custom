@@ -6,15 +6,10 @@ import UniformTypeIdentifiers
 // 汽水听歌模式只留 6 个居中；下面栏目（各平台首页货架）不删，
 // Soda 原有栏目保留在卡片页下方。
 
-/// 底部「漫游」页 = Coda 推荐那页：精选卡片 + 汽水模式 + 下面栏目，
-/// 顶部直接放平台登录入口，不用再去「我的」里翻。
+/// 底部「漫游」页 = Coda 推荐那页：精选卡片 + 汽水模式 + 下面栏目。
+/// 首页不放平台登录（用户 2026-12-22 明确不要），登录在「我的」插件页。
 struct CodaRecommendView: View {
     @ObservedObject private var registry = SodaPluginRegistry.shared
-    @State private var loginPlatform: SodaPluginRegistry.Platform?
-
-    private var platformPlugins: [SodaPluginRegistry.Platform] {
-        registry.platforms.filter { !$0.isAudioSourceOnly }
-    }
 
     var body: some View {
         NavigationStack {
@@ -22,7 +17,6 @@ struct CodaRecommendView: View {
                 VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
                     SodaPageHeader(eyebrow: "推荐", title: "漫游",
                                    subtitle: "点漫游直接播，每日推荐进列表挑。")
-                    loginSection
                     CodaCardsSection()
                     Color.clear.frame(height: 96)
                 }
@@ -34,54 +28,8 @@ struct CodaRecommendView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .onAppear { registry.loadIfNeeded() }
-        .sheet(item: $loginPlatform) { platform in
-            SodaPluginLoginSheet(platform: platform)
-        }
     }
 
-    private var loginSection: some View {
-        VStack(alignment: .leading, spacing: SodaSpacing.md) {
-            SodaSectionHeader(title: "平台登录",
-                              subtitle: platformPlugins.isEmpty
-                                ? "先装平台插件，装好这里就能登录"
-                                : "点平台登录，登好卡片和栏目才拉得到歌")
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: SodaSpacing.sm) {
-                    ForEach(platformPlugins) { platform in
-                        Button { loginPlatform = platform } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: platform.nickname == nil
-                                      ? "person.crop.circle.badge.plus"
-                                      : "checkmark.circle.fill")
-                                Text(platform.nickname == nil
-                                     ? "\(platform.shortName)登录"
-                                     : "\(platform.shortName)已登录")
-                                    .font(.subheadline.weight(.medium))
-                            }
-                            .padding(.horizontal, SodaSpacing.md)
-                            .padding(.vertical, SodaSpacing.sm)
-                            .background(Color.primary.opacity(0.05),
-                                        in: Capsule())
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    NavigationLink { SodaPluginPage() } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "puzzlepiece.extension.fill")
-                            Text("插件管理").font(.subheadline.weight(.medium))
-                        }
-                        .padding(.horizontal, SodaSpacing.md)
-                        .padding(.vertical, SodaSpacing.sm)
-                        .background(sodaColor.opacity(0.14), in: Capsule())
-                        .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.vertical, 2)
-            }
-        }
-    }
 }
 
 struct CodaCardsSection: View {
