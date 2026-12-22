@@ -475,16 +475,28 @@ final class SodaPluginRegistry: ObservableObject {
         var id: String { "\(platformID)-\(title)" }
     }
 
-    func recommendedSongs(platformID: String) async -> [Song] {
+    /// recommendations@1 的某个成员拉歌。汽水/网易云/Spotify 没有
+    /// getRecommendedSongs，只有 getPersonalFm（私人漫游/汽水推荐），
+    /// 每日推荐另有 getDailySongs——成员不对就拉不到歌（build156 实测）。
+    func recommendationSongs(platformID: String, member: String) async -> [Song] {
+        await ensureReady()
         guard let platform = platform(id: platformID), platform.enabled,
-              registration(for: platform)?.has("recommendations@1", "getRecommendedSongs") == true,
+              registration(for: platform)?.has("recommendations@1", member) == true,
               let runtime = runtime(for: platform),
               let value = try? await runtime.invoke(
                 source: platform.id, capability: "recommendations@1",
-                member: "getRecommendedSongs", []),
+                member: member, []),
               let items = value.array
         else { return [] }
         return items.compactMap { Self.pluginSong($0, platformID: platformID) }
+    }
+
+    func recommendedSongs(platformID: String) async -> [Song] {
+        let songs = await recommendationSongs(platformID: platformID,
+                                              member: "getRecommendedSongs")
+        if !songs.isEmpty { return songs }
+        return await recommendationSongs(platformID: platformID,
+                                         member: "getPersonalFm")
     }
 
     func homeShelves(onlyPlatformID: String? = nil) async -> [HomeShelf] {
@@ -564,6 +576,9 @@ final class SodaPluginRegistry: ObservableObject {
 
     /// 漫游：点开直放。推荐流优先，其次首页栏目歌曲/歌单。
     func roamingSongs(platformID: String) async -> [Song] {
+        let fm = await recommendationSongs(platformID: platformID,
+                                           member: "getPersonalFm")
+        if !fm.isEmpty { return fm }
         let recommended = await recommendedSongs(platformID: platformID)
         if !recommended.isEmpty { return recommended }
         let shelves = await homeShelves(onlyPlatformID: platformID)
@@ -580,6 +595,9 @@ final class SodaPluginRegistry: ObservableObject {
     /// 每日：进列表自己挑，和漫游不是一回事。栏目「每日」优先，
     /// 其次按日期轮换栏目歌单（华语优先），再其次推荐歌曲。
     func dailySongs(platformID: String) async -> [Song] {
+        let daily = await recommendationSongs(platformID: platformID,
+                                              member: "getDailySongs")
+        if !daily.isEmpty { return daily }
         let shelves = await homeShelves(onlyPlatformID: platformID)
         func chineseFirst(_ songs: [Song]) -> [Song] {
             let chinese = songs.filter {
