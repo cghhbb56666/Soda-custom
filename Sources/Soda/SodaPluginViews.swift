@@ -306,17 +306,30 @@ struct CodaCardsSection: View {
             .padding(SodaSpacing.lg)
             .frame(maxWidth: .infinity)
             .background {
-                ZStack {
-                    if let cover = player.current?.cover, !cover.isEmpty {
-                        CoverImage(cover: cover)
-                            .blur(radius: 28).opacity(0.8)
-                    } else {
-                        LinearGradient(colors: [sodaColor, sodaColor.opacity(0.5)],
-                                       startPoint: .topLeading, endPoint: .bottomTrailing)
+                // 随正在播的封面变色：封面图必须按区块尺寸铺满再模糊，
+                // 不定尺寸时背景层只剩一片灰、切歌也不变（build156 实测）。
+                // .id(cover) 让切歌时整层重建、立刻换色。
+                GeometryReader { geo in
+                    ZStack {
+                        if let cover = player.current?.cover, !cover.isEmpty {
+                            CoverImage(cover: cover)
+                                .frame(width: geo.size.width,
+                                       height: geo.size.height)
+                                .clipped()
+                                .blur(radius: 24)
+                                .id(cover)
+                        } else {
+                            LinearGradient(colors: [sodaColor, sodaColor.opacity(0.5)],
+                                           startPoint: .topLeading,
+                                           endPoint: .bottomTrailing)
+                        }
+                        Color.black.opacity(0.15)
                     }
-                    Color.black.opacity(0.18)
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
             }
+            .animation(.easeInOut(duration: 0.35),
+                       value: player.current?.cover)
             .clipShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
         }
     }
