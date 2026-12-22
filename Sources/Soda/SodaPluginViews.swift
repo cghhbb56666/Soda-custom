@@ -15,8 +15,8 @@ struct CodaRecommendView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
-                    SodaPageHeader(eyebrow: "推荐", title: "漫游",
-                                   subtitle: "点漫游直接播，每日推荐进列表挑。")
+                    // 照 Coda 推荐页：顶部只有大标题（导航栏 large title），
+                    // 没有 eyebrow 小字、没有说明句，下面直接精选卡片。
                     CodaCardsSection()
                     Color.clear.frame(height: 96)
                 }
@@ -25,7 +25,7 @@ struct CodaRecommendView: View {
             }
             .themeBackground()
             .navigationTitle("漫游")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(.large)
         }
         .onAppear { registry.loadIfNeeded() }
     }
@@ -104,10 +104,10 @@ struct CodaCardsSection: View {
 
     private var featuredSection: some View {
         VStack(alignment: .leading, spacing: SodaSpacing.md) {
-            SodaSectionHeader(title: "精选推荐",
+            SodaSectionHeader(title: "专属精选推荐",
                               subtitle: enabled.isEmpty
                                 ? "装了平台插件，这里就出漫游和每日推荐卡片"
-                                : "点漫游直接播，每日推荐进列表挑")
+                                : nil)
             if enabled.isEmpty {
                 NavigationLink { SodaPluginPage() } label: {
                     SodaQuickAction(title: "安装平台插件",
