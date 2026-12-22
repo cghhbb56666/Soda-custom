@@ -568,13 +568,38 @@ final class SodaPluginRegistry: ObservableObject {
 
     func homeShelves(onlyPlatformID: String? = nil) async -> [HomeShelf] {
         await ensureReady()
-        if let onlyPlatformID, let cached = shelvesCache[onlyPlatformID],
+        // 全平台货架也缓存（登录/插件变化时 shelvesCache 会清），
+        // 回到漫游页不用每次重拉，治加载卡慢（build163 实测）。
+        let cacheKey = onlyPlatformID ?? "__all__"
+        if let cached = shelvesCache[cacheKey],
            Date().timeIntervalSince(cached.0) < 600, !cached.1.isEmpty {
             return cached.1
         }
-        var shelves: [HomeShelf] = []
-        for platform in platforms where platform.enabled && !platform.isAudioSourceOnly
-            && (onlyPlatformID == nil || onlyPlatformID == platform.id) {
+        let targets = platforms.filter {
+            $0.enabled && !$0.isAudioSourceOnly
+                && (onlyPlatformID == nil || onlyPlatformID == $0.id)
+        }
+        // 各平台并行拉货架，不再逐个串行等（慢平台拖住全部卡片）。
+        let perPlatform = await withTaskGroup(
+            of: (Int, [HomeShelf]).self) { group in
+            for (index, platform) in targets.enumerated() {
+                group.addTask { @MainActor in
+                    (index, await self.homeShelves(for: platform))
+                }
+            }
+            var collected: [[HomeShelf]] =
+                Array(repeating: [], count: targets.count)
+            for await (index, mine) in group { collected[index] = mine }
+            return collected
+        }
+        let shelves = perPlatform.flatMap { $0 }
+        if !shelves.isEmpty {
+            shelvesCache[cacheKey] = (Date(), shelves)
+        }
+        return shelves
+    }
+
+    private func homeShelves(for platform: Platform) async -> [HomeShelf] {
             await pushSessionIfNeeded(platform)
             var mine: [HomeShelf] = []
             if let registration = registration(for: platform),
@@ -622,12 +647,7 @@ final class SodaPluginRegistry: ObservableObject {
                                           title: "为你推荐", songs: songs))
                 }
             }
-            shelves += mine
-        }
-        if let onlyPlatformID, !shelves.isEmpty {
-            shelvesCache[onlyPlatformID] = (Date(), shelves)
-        }
-        return shelves
+            return mine
     }
 
     func playlistSongs(_ playlist: HomePlaylist) async -> [Song] {

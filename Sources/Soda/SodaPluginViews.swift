@@ -40,6 +40,16 @@ struct CodaCardsSection: View {
     @State private var busyCard: String?
     @State private var message: String?
     @State private var dailyList: DailyList?
+    // 卡片封面单独拉、单独缓存：不等首页货架全部拉完才出图
+    // （build163 实测货架逐平台串行拉，卡片长时间一片红、加载卡慢）。
+    @State private var cardCovers: [String: String] =
+        UserDefaults.standard.dictionary(forKey: "soda.cardCovers")
+            as? [String: String] ?? [:]
+    @State private var coversLoading = false
+    @State private var showAggregateSettings = false
+    @State private var aggregateExcluded: Set<String> =
+        Set(UserDefaults.standard.stringArray(
+            forKey: "soda.aggregateExcluded") ?? [])
 
     private struct DailyList: Identifiable {
         let id = UUID(); let title: String; let songs: [Song]
@@ -96,9 +106,52 @@ struct CodaCardsSection: View {
 
     private func load() async {
         registry.loadIfNeeded()
+        if !shelves.isEmpty { return }
         loading = true
-        shelves = await registry.homeShelves()
+        async let shelvesTask = registry.homeShelves()
+        await loadCardCovers()
+        shelves = await shelvesTask
+        // 货架到了再补一次封面（直拉没拉到的平台用货架首图）。
+        for platform in enabled where cardCovers[platform.id] == nil {
+            if let cover = shelfCover(platform.id) {
+                cardCovers[platform.id] = cover
+            }
+        }
+        persistCardCovers()
         loading = false
+    }
+
+    /// 各平台并行直拉推荐首图作卡片封面，拉到就缓存，
+    /// 下次打开先出缓存图，不再等网络。
+    private func loadCardCovers() async {
+        let targets = enabled
+        guard !targets.isEmpty else { return }
+        coversLoading = true
+        defer { coversLoading = false }
+        await withTaskGroup(of: (String, String?).self) { group in
+            for platform in targets {
+                group.addTask { @MainActor in
+                    var songs = await registry.recommendedSongs(
+                        platformID: platform.id)
+                    if songs.first?.cover == nil {
+                        songs = await registry.dailySongs(
+                            platformID: platform.id)
+                    }
+                    return (platform.id,
+                            songs.first(where: { $0.cover != nil })?.cover)
+                }
+            }
+            for await (id, cover) in group {
+                if let cover, !cover.isEmpty {
+                    cardCovers[id] = cover
+                }
+            }
+        }
+        persistCardCovers()
+    }
+
+    private func persistCardCovers() {
+        UserDefaults.standard.set(cardCovers, forKey: "soda.cardCovers")
     }
 
     // MARK: 精选卡片（漫游 + 每日）
@@ -131,11 +184,15 @@ struct CodaCardsSection: View {
         }
     }
 
-    private func cardCover(_ platformID: String) -> String? {
+    private func shelfCover(_ platformID: String) -> String? {
         shelves.first { $0.platformID == platformID && !$0.songs.isEmpty }?
             .songs.first?.cover
             ?? shelves.first { $0.platformID == platformID && !$0.playlists.isEmpty }?
             .playlists.first?.cover
+    }
+
+    private func cardCover(_ platformID: String) -> String? {
+        cardCovers[platformID] ?? shelfCover(platformID)
     }
 
     // 照 Coda FeaturedCard：250×334 竖长卡，封面在上、下沿融进文字区，
@@ -179,6 +236,13 @@ struct CodaCardsSection: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, SodaSpacing.lg)
                 .padding(.bottom, SodaSpacing.lg)
+                if cover == nil && coversLoading {
+                    VStack(spacing: 8) {
+                        ProgressView().tint(.white)
+                        Text("正在加载…").font(.system(size: 13))
+                    }
+                    .frame(width: 250, height: 334)
+                }
                 if busy {
                     ProgressView().tint(.white)
                         .frame(width: 250, height: 334)
@@ -258,95 +322,166 @@ struct CodaCardsSection: View {
     // 点开把各启用平台的漫游并行拉回来，去重后按平台顺序交错连播；
     // 平台范围和顺序跟插件页的启用/拖动排序走，不另设配置。
 
-    private var aggregateRoamingBanner: some View {
-        Button {
-            guard busyCard == nil else { return }
-            busyCard = "aggregate-roam"
-            Task {
-                let platforms = enabled
-                let perPlatform = await withTaskGroup(
-                    of: (Int, [Song]).self) { group in
-                    for (index, platform) in platforms.enumerated() {
-                        group.addTask {
-                            (index, await registry.roamingSongs(
-                                platformID: platform.id))
-                        }
-                    }
-                    var collected: [[Song]] =
-                        Array(repeating: [], count: platforms.count)
-                    for await (index, songs) in group {
-                        collected[index] = songs
-                    }
-                    return collected
-                }
-                // 交错：每轮各平台取一首，同一首歌（歌名+歌手）只留第一次。
-                var mixed: [Song] = []
-                var seen = Set<String>()
-                var round = 0
-                while mixed.count < 60 {
-                    var added = false
-                    for songs in perPlatform where round < songs.count {
-                        let song = songs[round]
-                        let key = song.name.lowercased() + "|"
-                            + song.artist.lowercased()
-                        if seen.insert(key).inserted {
-                            mixed.append(song)
-                            added = true
-                        }
-                    }
-                    if !added && perPlatform.allSatisfy({ round >= $0.count }) {
-                        break
-                    }
-                    round += 1
-                }
-                busyCard = nil
-                if let first = mixed.first {
-                    player.play(first, in: mixed)
-                } else {
-                    message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
-                }
-            }
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(LinearGradient(
-                            colors: [sodaColor, Color.purple.opacity(0.85)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing))
-                        .frame(width: 44, height: 44)
-                    if busyCard == "aggregate-roam" {
-                        ProgressView().tint(.white).scaleEffect(0.85)
-                    } else {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("跨平台聚合漫游")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                    Text("融合 \(enabled.map(\.shortName).joined(separator: "/")) 推荐池，去重交错连播")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
-            .background(Color.primary.opacity(0.055),
-                        in: RoundedRectangle(cornerRadius: 16,
-                                             style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
-            }
-            .contentShape(Rectangle())
+    /// 聚合漫游纳入的平台：启用且没在设置页关掉，顺序跟插件页排序走。
+    private var aggregatePlatforms: [SodaPluginRegistry.Platform] {
+        enabled.filter { !aggregateExcluded.contains($0.id) }
+    }
+
+    private func startAggregateRoaming() {
+        guard busyCard == nil else { return }
+        let platforms = aggregatePlatforms
+        guard !platforms.isEmpty else {
+            message = "聚合漫游的平台都关了，点最右边按钮打开至少一个"
+            return
         }
-        .buttonStyle(.plain)
-        .disabled(busyCard == "aggregate-roam")
+        busyCard = "aggregate-roam"
+        Task {
+            let perPlatform = await withTaskGroup(
+                of: (Int, [Song]).self) { group in
+                for (index, platform) in platforms.enumerated() {
+                    group.addTask {
+                        (index, await registry.roamingSongs(
+                            platformID: platform.id))
+                    }
+                }
+                var collected: [[Song]] =
+                    Array(repeating: [], count: platforms.count)
+                for await (index, songs) in group {
+                    collected[index] = songs
+                }
+                return collected
+            }
+            // 交错：每轮各平台取一首，同一首歌（歌名+歌手）只留第一次。
+            var mixed: [Song] = []
+            var seen = Set<String>()
+            var round = 0
+            while mixed.count < 60 {
+                var added = false
+                for songs in perPlatform where round < songs.count {
+                    let song = songs[round]
+                    let key = song.name.lowercased() + "|"
+                        + song.artist.lowercased()
+                    if seen.insert(key).inserted {
+                        mixed.append(song)
+                        added = true
+                    }
+                }
+                if !added && perPlatform.allSatisfy({ round >= $0.count }) {
+                    break
+                }
+                round += 1
+            }
+            busyCard = nil
+            if let first = mixed.first {
+                player.play(first, in: mixed)
+            } else {
+                message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
+            }
+        }
+    }
+
+    // 照 Coda：点横幅主体直接播放，最右边按钮进设置页。
+    private var aggregateRoamingBanner: some View {
+        HStack(spacing: 0) {
+            Button { startAggregateRoaming() } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(LinearGradient(
+                                colors: [sodaColor, Color.purple.opacity(0.85)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                            .frame(width: 44, height: 44)
+                        if busyCard == "aggregate-roam" {
+                            ProgressView().tint(.white).scaleEffect(0.85)
+                        } else {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("跨平台聚合漫游")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text(aggregatePlatforms.isEmpty
+                             ? "平台都关了，点右边按钮打开"
+                             : "融合 \(aggregatePlatforms.map(\.shortName).joined(separator: "/")) 推荐池，去重交错连播")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 14)
+                .padding(.vertical, 11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(busyCard == "aggregate-roam")
+
+            Button { showAggregateSettings = true } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 48)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("聚合漫游设置")
+        }
+        .background(Color.primary.opacity(0.055),
+                    in: RoundedRectangle(cornerRadius: 16,
+                                         style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 0.75)
+        }
+        .sheet(isPresented: $showAggregateSettings) {
+            NavigationStack {
+                List {
+                    Section {
+                        ForEach(enabled) { platform in
+                            Toggle(platform.name, isOn: Binding(
+                                get: { !aggregateExcluded.contains(platform.id) },
+                                set: { on in
+                                    if on {
+                                        aggregateExcluded.remove(platform.id)
+                                    } else {
+                                        aggregateExcluded.insert(platform.id)
+                                    }
+                                    UserDefaults.standard.set(
+                                        Array(aggregateExcluded),
+                                        forKey: "soda.aggregateExcluded")
+                                }))
+                        }
+                    } header: {
+                        Text("参与聚合漫游的平台")
+                    } footer: {
+                        Text("顺序跟插件页拖动排序走；关掉的平台不进聚合漫游。")
+                    }
+                    Section {
+                        Button {
+                            showAggregateSettings = false
+                            startAggregateRoaming()
+                        } label: {
+                            Label("立即开始", systemImage: "play.fill")
+                        }
+                        .disabled(aggregatePlatforms.isEmpty
+                                  || busyCard == "aggregate-roam")
+                    }
+                }
+                .navigationTitle("聚合漫游")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showAggregateSettings = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
     }
 
     // MARK: 汽水听歌模式（只留 6 个，居中 3×2，随封面变色）
