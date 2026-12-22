@@ -39,6 +39,11 @@ final class SodaPluginRegistry: ObservableObject {
     /// 成功后漫游仍拉不到歌），宿主必须再调 restoreSession 把凭证
     /// 交回去，插件里才算已登录（同 Coda 的 pushSession）。
     private var pushedSessions: [String: String] = [:]
+    /// 插件取流地址缓存（song.id -> 地址/档位/时间）。插件解析
+    /// 每次都要走一趟网络且不缓存，切歌就每次干等（2026-12-23
+    /// 实测切歌慢）；地址一般能用一阵，缓存 20 分钟，恢复重
+    /// 解析（fresh）时绕过并覆盖。下一首预解析也靠它命中。
+    private var playbackCache: [String: (URL, String, Date)] = [:]
 
     /// 用户自调的平台顺序（插件页拖动排序），首页卡片跟着这个顺序。
     private var customOrder: [String] {
@@ -435,7 +440,11 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     /// 插件取流：最高档优先（master 起），拿不到返回 nil 走 Soda 原生线兜底。
-    func playbackURL(for song: Song) async -> (URL, String)? {
+    func playbackURL(for song: Song, fresh: Bool = false) async -> (URL, String)? {
+        if !fresh, let cached = playbackCache[song.id],
+           Date().timeIntervalSince(cached.2) < 1200 {
+            return (cached.0, cached.1)
+        }
         await ensureReady()
         guard let (platformID, item) = Self.pluginItems[song.id],
               platformID != "applemusic", // DRM 只有试听，走原生跨平台匹配
@@ -464,6 +473,7 @@ final class SodaPluginRegistry: ObservableObject {
         case "high", "320k": token = "320k"
         default: token = "128k"
         }
+        playbackCache[song.id] = (url, token, Date())
         return (url, token)
     }
 
@@ -724,8 +734,9 @@ final class SodaPluginRegistry: ObservableObject {
     /// 从首页栏目歌曲 + 歌单里补非英文歌，直到凑够 target。
     func supplementNonEnglish(platformID: String, into result: inout [Song],
                               seen: inout Set<String>, target: Int) async {
-        // 没开英文过滤就不用补中文歌，列表少就少。
-        if result.count >= target || !Self.filterEnglishSongs { return }
+        // 没开英文过滤也要补：漫游流本身拉不到歌时（汽水实测）
+        // 靠首页栏目/歌单兜底，不能点了只弹没拉到歌。
+        if result.count >= target { return }
         let shelves = await homeShelves(onlyPlatformID: platformID)
         for shelf in shelves {
             Self.collectNonEnglish(shelf.songs, into: &result, seen: &seen, target: target)

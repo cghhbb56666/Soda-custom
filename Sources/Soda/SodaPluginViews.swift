@@ -294,7 +294,7 @@ struct CodaCardsSection: View {
                 if let first = songs.first {
                     player.play(first, in: songs)
                 } else {
-                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)漫游没拉到歌，登录状态可能过期，去「我的」→ 插件里重新登录"
+                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)漫游没拉到歌，稍后再点一次；一直这样把截图发我"
                 }
             }
         }
@@ -311,7 +311,7 @@ struct CodaCardsSection: View {
                 let songs = await registry.dailySongs(platformID: platform.id)
                 busyCard = nil
                 if songs.isEmpty {
-                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)每日推荐没拉到歌，登录状态可能过期，去「我的」→ 插件里重新登录"
+                    message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)每日推荐没拉到歌，稍后再点一次；一直这样把截图发我"
                 } else {
                     dailyList = DailyList(title: "\(platform.shortName)每日推荐", songs: songs)
                 }

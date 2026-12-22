@@ -1957,13 +1957,11 @@ final class Player: ObservableObject {
         // Only warm the next song once this one is safely buffered:
         // prefetch traffic competing with a thin buffer is itself
         // a cause of mid-song drops.
-        let remaining = duration - position
-        let prefetchOK = smartAudio
-            ? SmartAudioEngine.shouldPrefetch(
-                remainingSeconds: remaining,
-                bufferedAheadSeconds: bufferedAhead(), quality: quality)
-            : remaining <= Double(NativeSourceConfig.current.preresolveLeadSeconds)
-                && bufferedAhead() >= 15
+        // 不等快播完才预解析：手动切歌多半在歌的前半段，那时
+        // 下一首还没解析，切过去就要干等插件/线路解析（2026-12-23
+        // 实测切歌慢）。当前歌缓冲够 12 秒就提前把下一首地址
+        // 解析好进缓存，手动切歌直接命中。
+        let prefetchOK = bufferedAhead() >= 12
         guard isPlaying, duration > 0, prefetchOK,
               let nextSong = upcomingSong(), prefetchedID != nextSong.id else { return }
         prefetchedID = nextSong.id

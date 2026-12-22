@@ -647,7 +647,7 @@ struct NativeSourceProvider {
         // 插件歌曲先走插件取流（最高档优先，不降音质）；
         // 拿不到再走 Soda 原生线跨平台兜底。
         if song.handle.hasPrefix("plugin:"),
-           let plugin = await SodaPluginRegistry.shared.playbackURL(for: song) {
+           let plugin = await SodaPluginRegistry.shared.playbackURL(for: song, fresh: fresh) {
             return ResolvedStream(url: plugin.0, source: "plugin",
                                   actualToken: plugin.1)
         }
