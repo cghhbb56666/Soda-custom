@@ -938,15 +938,15 @@ final class Player: ObservableObject {
         let loader = StreamCacheLoader(remoteURL: url, songID: song.id, tier: tier.rawValue,
                                        discardExisting: bypassCache)
         let item = AVPlayerItem(asset: loader.makeAsset())
-        if smartAudio {
-            item.preferredForwardBufferDuration =
-                SmartAudioEngine.bufferSeconds(
-                    quality: tier, recoveryAttempts: recoveryAttempts)
-        }
+        // build171: 起播只等约3秒缓冲就出声，母带原来等10秒
+        // + automaticallyWaits 一起把切歌卡在 0:00 转圈。
+        // 这只是起播缓冲门槛，音质档位不变、不降音质；
+        // 后续字节由 StreamCache 边下边播续上。
+        item.preferredForwardBufferDuration = 3
         return (item, loader)
     }
     private func configure(_ player: AVPlayer) {
-        player.automaticallyWaitsToMinimizeStalling = true
+        player.automaticallyWaitsToMinimizeStalling = false // build171: 起播不等缓冲（母带转圈卡0:00），不降音质
         player.volume = effectiveVolume
     }
 
@@ -1834,7 +1834,7 @@ final class Player: ObservableObject {
                 return
             }
             let deck = AVPlayer(playerItem: item)
-            deck.automaticallyWaitsToMinimizeStalling = true
+            deck.automaticallyWaitsToMinimizeStalling = false // build171: 起播不等缓冲（母带转圈卡0:00），不降音质
             deck.volume = 0
             preparedNextItem = item
             preparedNextPlayer = deck
@@ -1935,6 +1935,7 @@ final class Player: ObservableObject {
         }
     }
     private var prefetchedID: String?
+    private var prefetchedIDs: Set<String> = []
     /// Racing + cache: resolve the next song early (address lands
     /// in the persistent cache) and warm its first bytes, so the
     /// switch is instant.
@@ -1954,34 +1955,38 @@ final class Player: ObservableObject {
         return ahead
     }
     private func maybePrefetchNext() {
-        // Only warm the next song once this one is safely buffered:
-        // prefetch traffic competing with a thin buffer is itself
-        // a cause of mid-song drops.
-        // 不等快播完才预解析：手动切歌多半在歌的前半段，那时
-        // 下一首还没解析，切过去就要干等插件/线路解析（2026-12-23
-        // 实测切歌慢）。当前歌缓冲够 12 秒就提前把下一首地址
-        // 解析好进缓存，手动切歌直接命中。
-        let prefetchOK = bufferedAhead() >= 12
-        guard isPlaying, duration > 0, prefetchOK,
-              let nextSong = upcomingSong(), prefetchedID != nextSong.id else { return }
-        prefetchedID = nextSong.id
+        // build171: 当前歌缓冲够 3 秒就预解析后面两首（原来
+        // 只备下一首且要缓冲够 12 秒，连续手动切歌必然干等
+        // 插件/线路解析，实测切歌转圈卡 0:00）。地址进
+        // NativeSourceCache（默认 8 分钟），切过去直接命中。
+        // 随机播放时第二首不可知，只备已定的下一首。
+        guard isPlaying, duration > 0, bufferedAhead() >= 3,
+              let first = upcomingSong() else { return }
+        var targets = [first]
+        if !shuffle, queue.count > 2,
+           let idx = queue.firstIndex(where: { $0.id == first.id }) {
+            let second = queue[(idx + 1) % queue.count]
+            if second.id != current?.id { targets.append(second) }
+        }
         let quality = quality
-        Task { [resolver] in
-            guard let url = try? await resolver.resolve(song: nextSong, token: quality.rawValue),
-                  !url.isFileURL else { return }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
-            // Hard byte cap while streaming: a server that ignores
-            // Range would otherwise send the whole lossless file
-            // and starve the song that is actually playing.
-            guard let (bytes, _) = try? await URLSession.shared.bytes(for: req) else { return }
-            var received = 0
-            do {
-                for try await _ in bytes {
-                    received += 1
-                    if received >= 262_144 { break }
-                }
-            } catch { return }
+        for target in targets where !prefetchedIDs.contains(target.id) {
+            prefetchedIDs.insert(target.id)
+            if prefetchedIDs.count > 64 { prefetchedIDs.removeAll(); prefetchedIDs.insert(target.id) }
+            prefetchedID = target.id
+            Task { [resolver] in
+                guard let url = try? await resolver.resolve(song: target, token: quality.rawValue),
+                      !url.isFileURL else { return }
+                var req = URLRequest(url: url, timeoutInterval: 10)
+                req.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
+                guard let (bytes, _) = try? await URLSession.shared.bytes(for: req) else { return }
+                var received = 0
+                do {
+                    for try await _ in bytes {
+                        received += 1
+                        if received >= 262_144 { break }
+                    }
+                } catch { return }
+            }
         }
     }
     private func cancelMix(advanceIfEnded: Bool = true) {
