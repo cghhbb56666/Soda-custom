@@ -130,11 +130,24 @@ struct CodaCardsSection: View {
                    _ mine: [SodaPluginRegistry.HomeShelf]) {
             byPlatform[platformID] = mine
             shelves = order.flatMap { byPlatform[$0] ?? [] }
-            if let cover = mine.lazy.flatMap({ shelf in
+            // 漫游卡和每日卡各存一张不同的图（build169 实测两卡
+            // 同图）：漫游取货架第一张，每日取另一张不同的，
+            // 优先靠后货架的图，两卡一眼能分开。
+            var distinct: [String] = []
+            for cover in mine.flatMap({ shelf in
                 shelf.songs.compactMap(\.cover)
                     + shelf.playlists.compactMap(\.cover)
-            }).first(where: { !$0.isEmpty }) {
-                cardCovers[platformID] = cover
+            }) where !cover.isEmpty && !distinct.contains(cover) {
+                distinct.append(cover)
+            }
+            if let first = distinct.first {
+                cardCovers["\(platformID)#roam"] = first
+                if let other = distinct.dropFirst().last {
+                    cardCovers["\(platformID)#daily"] = other
+                } else {
+                    cardCovers.removeValue(forKey: "\(platformID)#daily")
+                }
+                cardCovers.removeValue(forKey: platformID)
                 persistCardCovers()
             }
         }
@@ -183,15 +196,38 @@ struct CodaCardsSection: View {
         }
     }
 
-    private func shelfCover(_ platformID: String) -> String? {
-        shelves.first { $0.platformID == platformID && !$0.songs.isEmpty }?
-            .songs.first?.cover
-            ?? shelves.first { $0.platformID == platformID && !$0.playlists.isEmpty }?
-            .playlists.first?.cover
+    private func shelfCovers(_ platformID: String) -> [String] {
+        var distinct: [String] = []
+        for cover in shelves.filter { $0.platformID == platformID }
+            .flatMap({ $0.songs.compactMap(\.cover)
+                + $0.playlists.compactMap(\.cover) })
+        where !cover.isEmpty && !distinct.contains(cover) {
+            distinct.append(cover)
+        }
+        return distinct
     }
 
-    private func cardCover(_ platformID: String) -> String? {
-        cardCovers[platformID] ?? shelfCover(platformID)
+    private func cardCover(_ platformID: String, kind: String) -> String? {
+        if let saved = cardCovers["\(platformID)#\(kind)"] {
+            return saved
+        }
+        let distinct = shelfCovers(platformID)
+        // 每日卡绝不回退到漫游那张图：没有第二张就先空着等加载，
+        // 也不要两卡同图（用户 2026-12-23 两次指出）。
+        return kind == "daily" ? distinct.dropFirst().last
+            : distinct.first
+    }
+
+    /// 点开漫游/每日拉到歌后，把这张卡的图换成这批歌的第一张
+    /// （和另一张卡不同），下次进来两卡就是各自真实的图。
+    private func updateCardCover(_ platformID: String, kind: String,
+                                 songs: [Song]) {
+        let otherKind = kind == "daily" ? "roam" : "daily"
+        let other = cardCover(platformID, kind: otherKind)
+        guard let cover = songs.compactMap(\.cover)
+            .first(where: { !$0.isEmpty && $0 != other }) else { return }
+        cardCovers["\(platformID)#\(kind)"] = cover
+        persistCardCovers()
     }
 
     // 照 Coda FeaturedCard：250×334 竖长卡，封面在上、下沿融进文字区，
@@ -282,7 +318,7 @@ struct CodaCardsSection: View {
     private func roamingCard(_ platform: SodaPluginRegistry.Platform) -> some View {
         bigCard(title: roamingTitle(platform), caption: "连续推荐",
                 detail: "点开直接播", platformName: platform.shortName,
-                cover: cardCover(platform.id),
+                cover: cardCover(platform.id, kind: "roam"),
                 busy: busyCard == "roam-\(platform.id)") {
             guard busyCard == nil else { return }
             busyCard = "roam-\(platform.id)"
@@ -291,6 +327,7 @@ struct CodaCardsSection: View {
                     await registry.roamingSongs(platformID: platform.id),
                     now: Date())
                 busyCard = nil
+                updateCardCover(platform.id, kind: "roam", songs: songs)
                 if let first = songs.first {
                     player.play(first, in: songs)
                 } else {
@@ -303,13 +340,14 @@ struct CodaCardsSection: View {
     private func dailyCard(_ platform: SodaPluginRegistry.Platform) -> some View {
         bigCard(title: "每日推荐", caption: "每天更新",
                 detail: "进列表挑歌", platformName: platform.shortName,
-                cover: cardCover(platform.id),
+                cover: cardCover(platform.id, kind: "daily"),
                 busy: busyCard == "daily-\(platform.id)") {
             guard busyCard == nil else { return }
             busyCard = "daily-\(platform.id)"
             Task {
                 let songs = await registry.dailySongs(platformID: platform.id)
                 busyCard = nil
+                updateCardCover(platform.id, kind: "daily", songs: songs)
                 if songs.isEmpty {
                     message = platform.nickname == nil ? "\(platform.name)还没登录，去「我的」→ 插件里登录后再点" : "\(platform.name)每日推荐没拉到歌，稍后再点一次；一直这样把截图发我"
                 } else {

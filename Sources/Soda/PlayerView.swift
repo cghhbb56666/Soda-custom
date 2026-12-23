@@ -330,6 +330,7 @@ struct PlayerView: View {
     // 整页跟手往右移、露出底下的首页，松手过阈值滑出屏幕，
     // 没过就弹回去。以前只有松手过阈值才关，页面不动，不顺手。
     @State private var exitDragX: CGFloat = 0
+    @State private var exitDragLocked = false
     @State private var exitDismissing = false
     @State private var bounceScale: CGFloat = 1
     @State private var breathScale: CGFloat = 1
@@ -373,6 +374,11 @@ struct PlayerView: View {
 
     var body: some View {
         GeometryReader { geo in
+            // 右滑退出照 Coda 视频：整页先变卡片（缩小+圆角）
+            // 再跟手往右滑出，露出底下的首页。
+            let exitProgress = min(max(
+                exitDragX / max(geo.size.width, 1), 0), 1)
+            let exitCard = min(exitProgress * 3, 1)
             let metrics = AppleControlMetrics(
                 width: max(0, min(max(0, min(geo.size.width - 48, 960)) - 16, 420)),
                 height: geo.size.height)
@@ -403,6 +409,10 @@ struct PlayerView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .clipShape(RoundedRectangle(
+                cornerRadius: 38 * exitCard, style: .continuous)
+                .inset(by: -80 * (1 - exitCard)))
+            .scaleEffect(1 - 0.08 * exitCard)
             .offset(x: exitDragX)
             // The close swipe covers the page but never starts in
             // the bottom controls: dragging the progress bar (or the
@@ -687,7 +697,6 @@ struct PlayerView: View {
                 .offset(y: showsArtwork && !reduceMotion ? 40 : 0)
                 .opacity(showsArtwork ? 0 : 1)
                 .animation(reduceMotion ? nil : (showsArtwork ? smoothAnim(0.24) : smoothAnim(0.40)?.delay(0.08)), value: showsArtwork)
-                .gesture(dismissDrag())
 
                 panelContent(song, metrics: metrics)
                     .frame(width: controlsWidth)
@@ -826,21 +835,26 @@ struct PlayerView: View {
             }
             return false
         }
-        return DragGesture(minimumDistance: 10)
+        // 全局坐标：页面本身在跟手移动，用本地坐标 translation
+        // 会被页面位移反馈抵消，越滑越不跟手（build169 实测
+        // 和 Coda 差很多）。方向一旦锁定为右滑就一直跟手，
+        // 中途竖直分量变大也不停。
+        return DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { value in
                 guard !exitDismissing, !excluded(value) else { return }
                 let w = value.translation.width
                 let h = value.translation.height
-                if w > 0, w > abs(h) * 1.2 {
-                    exitDragX = w
-                } else if exitDragX != 0, w <= 0 {
-                    exitDragX = 0
+                if !exitDragLocked {
+                    guard w > 8, w > abs(h) * 1.15 else { return }
+                    exitDragLocked = true
                 }
+                exitDragX = max(0, w - 8)
             }
             .onEnded { value in
                 // A drag that started on the progress bar is a scrub,
                 // however far right it travelled (see excluded()).
                 if excluded(value) {
+                    exitDragLocked = false
                     if exitDragX != 0 {
                         withAnimation(.spring(response: 0.32,
                                               dampingFraction: 0.86)) {
@@ -853,8 +867,11 @@ struct PlayerView: View {
                 let width = pageWidth > 0
                     ? pageWidth : UIScreen.main.bounds.width
                 let flick = value.predictedEndTranslation.width
-                if w > 0, w > abs(h) * 1.2,
-                   (w > max(80, width * 0.25) || flick > width * 0.6) {
+                let wasLocked = exitDragLocked
+                exitDragLocked = false
+                if wasLocked,
+                   (exitDragX > max(70, width * 0.22)
+                    || flick > width * 0.55) {
                     // 先把整页滑出屏幕再无动画关掉 cover，
                     // 不然系统还会再播一遍下滑关闭动画。
                     exitDismissing = true
@@ -1177,7 +1194,6 @@ struct PlayerView: View {
                     }
                 }
             }
-            .gesture(dismissDrag())
             .accessibilityLabel(expanded ? "显示歌词" : "显示大封面")
     }
 
