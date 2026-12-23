@@ -18,7 +18,6 @@ struct ContentView: View {
     private var offline: Bool { offlineMode || network.isOffline }
     @State private var showPlayer = false
     @State private var selectedTab = 0
-    @State private var showBackupReminder = false
     @AppStorage("soda.onboardingDone") private var onboardingDone = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showOnboarding = false
@@ -54,10 +53,6 @@ struct ContentView: View {
             Button("一键换线") { player.switchSource() }
             Button("好", role: .cancel) { player.error = nil }
         } message: { Text(player.error ?? "") }
-        .alert("该备份歌单了", isPresented: $showBackupReminder) {
-            Button("去我的导出") { selectedTab = 3 }
-            Button("稍后", role: .cancel) {}
-        } message: { Text("已经一个月没导出歌单数据了，导出一份存好，换手机也不丢。在我的 → 通用里导出。") }
         .onAppear {
             // First launch only: an existing library means this is
             // not a new user, never interrupt with the guide.
@@ -69,7 +64,10 @@ struct ContentView: View {
                     onboardingDone = true
                 }
             }
-            if library.backupDue { showBackupReminder = true }
+            // No backup-reminder popup on launch: it fired every
+            // launch until an export happened and "稍后" recorded
+            // nothing, so it could never be dismissed. The backup
+            // entry and its due hint stay in 我的.
             if UserDefaults.standard.bool(forKey: "soda.weeklyReport") {
                 library.scheduleWeeklyReport()
             }
