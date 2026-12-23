@@ -1985,7 +1985,13 @@ final class Player: ObservableObject {
         // 其余只备地址，免得抢正在播的歌的带宽。
         // 地址缓存约 8~20 分钟过期，备过 10 分钟的歌
         // 重新排队刷新，长听时整列一直是热的。
+        // LiveContainer guest processes get a much smaller
+        // memory budget than a sideloaded app, and the seam
+        // (prepared deck handover + next resolve + artwork)
+        // is the heaviest moment: never start the 30-song
+        // pre-resolve in the last stretch of a song.
         guard isPlaying, duration > 0, bufferedAhead() >= 3,
+              duration - position > 30,
               prefetchTask == nil,
               let current, queue.count > 1,
               let idx = queue.firstIndex(where: { $0.id == current.id })
@@ -2031,6 +2037,12 @@ final class Player: ObservableObject {
                     group.addTask { @MainActor [weak self] in
                         for (position, target) in lane.enumerated() {
                             guard let self, !Task.isCancelled else { return }
+                            if self.starting
+                                || (self.duration > 0
+                                    && self.duration - self.position < 20) {
+                                self.prefetchedAt[target.id] = nil
+                                continue
+                            }
                             // 队列已换掉的歌不用再备，省插件请求。
                             guard self.queue.contains(where: { $0.id == target.id })
                             else { continue }
@@ -2134,6 +2146,11 @@ final class Player: ObservableObject {
         // threw it away and resolved fresh at the seam.
         let idx = queue.firstIndex { $0.id == current.id } ?? 0
         let nextSong = upcomingSong() ?? queue[(idx + 1) % queue.count]
+        if auto {
+            artworkCache = artworkCache.filter { $0.key == nextSong.id }
+            animatedCache = animatedCache.filter { $0.key == nextSong.id }
+            motionCache = motionCache.filter { $0.key == nextSong.id }
+        }
         Task { await start(nextSong, autoplay: auto || wantsPlay) }
     }
     func previous() {
