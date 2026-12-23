@@ -198,11 +198,12 @@ struct CodaCardsSection: View {
 
     private func shelfCovers(_ platformID: String) -> [String] {
         var distinct: [String] = []
-        for cover in shelves.filter { $0.platformID == platformID }
-            .flatMap({ $0.songs.compactMap(\.cover)
-                + $0.playlists.compactMap(\.cover) })
-        where !cover.isEmpty && !distinct.contains(cover) {
-            distinct.append(cover)
+        for shelf in shelves where shelf.platformID == platformID {
+            for cover in shelf.songs.compactMap(\.cover)
+                + shelf.playlists.compactMap(\.cover)
+            where !cover.isEmpty && !distinct.contains(cover) {
+                distinct.append(cover)
+            }
         }
         return distinct
     }
