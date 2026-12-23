@@ -1582,7 +1582,25 @@ final class Player: ObservableObject {
         }
         let stalledFor = Date().timeIntervalSince(lastAdvanceAt)
         let nearEnd = duration > 0 && duration - now < 2
-        guard !nearEnd else { return }
+        if nearEnd {
+            // The end-of-item notification is the normal
+            // advance, but it is a single point of failure:
+            // if it is ever missed (consumed by a mix, fired
+            // while a start was in flight, item swapped under
+            // it), playback sat stopped at the tail forever
+            // because this watchdog deliberately ignored the
+            // last two seconds. A playhead parked at the end
+            // for a few seconds with intent to play means the
+            // song is over: advance here as the fallback.
+            // next(auto:) still honours repeat-one and
+            // sleep-after-current.
+            if now >= duration - 1.5, stalledFor >= 3,
+               (av?.rate ?? 0) == 0 {
+                lastAdvancePosition = now; lastAdvanceAt = Date()
+                next(auto: true)
+            }
+            return
+        }
         let thresholds = smartAudio
             ? SmartAudioEngine.stallThresholds(
                 recoveryAttempts: recoveryAttempts)
