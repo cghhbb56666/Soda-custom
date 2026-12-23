@@ -1935,7 +1935,8 @@ final class Player: ObservableObject {
         }
     }
     private var prefetchedID: String?
-    private var prefetchedIDs: Set<String> = []
+    private var prefetchedAt: [String: Date] = [:]
+    private var prefetchTask: Task<Void, Never>?
     /// Racing + cache: resolve the next song early (address lands
     /// in the persistent cache) and warm its first bytes, so the
     /// switch is instant.
@@ -1955,37 +1956,86 @@ final class Player: ObservableObject {
         return ahead
     }
     private func maybePrefetchNext() {
-        // build171: 当前歌缓冲够 3 秒就预解析后面两首（原来
-        // 只备下一首且要缓冲够 12 秒，连续手动切歌必然干等
-        // 插件/线路解析，实测切歌转圈卡 0:00）。地址进
-        // NativeSourceCache（默认 8 分钟），切过去直接命中。
-        // 随机播放时第二首不可知，只备已定的下一首。
+        // build172: 随意切歌流畅——不只备下一首。当前歌缓冲
+        // 够 3 秒后，后台按离当前歌的远近把整列（前后各
+        // 一圈，最多 30 首；随机播放则备已定的下一首 +
+        // 队列里其余歌）的播放地址提前解析好进缓存，
+        // 点哪首直接命中地址起播，不再现等插件/线路解析
+        // （实测现解析最少 7 秒）。不降音质：预解析用的
+        // 就是当前选的音质档。两条道并行、道内顺序解析，
+        // 不一窝蜂打插件；只有最近的一首顺带预热首字节，
+        // 其余只备地址，免得抢正在播的歌的带宽。
+        // 地址缓存约 8~20 分钟过期，备过 10 分钟的歌
+        // 重新排队刷新，长听时整列一直是热的。
         guard isPlaying, duration > 0, bufferedAhead() >= 3,
-              let first = upcomingSong() else { return }
-        var targets = [first]
-        if !shuffle, queue.count > 2,
-           let idx = queue.firstIndex(where: { $0.id == first.id }) {
-            let second = queue[(idx + 1) % queue.count]
-            if second.id != current?.id { targets.append(second) }
+              prefetchTask == nil,
+              let current, queue.count > 1,
+              let idx = queue.firstIndex(where: { $0.id == current.id })
+        else { return }
+        let now = Date()
+        var ordered: [Song] = []
+        var seen: Set<String> = [current.id]
+        func add(_ song: Song) {
+            guard !seen.contains(song.id), song.localFile == nil else { return }
+            seen.insert(song.id)
+            ordered.append(song)
         }
+        if shuffle {
+            if let planned = upcomingSong() { add(planned) }
+            for song in queue { add(song) }
+        } else {
+            let n = queue.count
+            for distance in 1...min(n - 1, 30) {
+                add(queue[(idx + distance) % n])
+                add(queue[(idx - distance % n + n) % n])
+            }
+        }
+        let targets = Array(ordered.filter { song in
+            guard let at = prefetchedAt[song.id] else { return true }
+            return now.timeIntervalSince(at) > 600
+        }.prefix(30))
+        guard !targets.isEmpty else { return }
+        for target in targets { prefetchedAt[target.id] = now }
+        if prefetchedAt.count > 200 {
+            prefetchedAt = prefetchedAt.filter {
+                now.timeIntervalSince($0.value) <= 600
+            }
+        }
+        prefetchedID = targets.first?.id
         let quality = quality
-        for target in targets where !prefetchedIDs.contains(target.id) {
-            prefetchedIDs.insert(target.id)
-            if prefetchedIDs.count > 64 { prefetchedIDs.removeAll(); prefetchedIDs.insert(target.id) }
-            prefetchedID = target.id
-            Task { [resolver] in
-                guard let url = try? await resolver.resolve(song: target, token: quality.rawValue),
-                      !url.isFileURL else { return }
-                var req = URLRequest(url: url, timeoutInterval: 10)
-                req.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
-                guard let (bytes, _) = try? await URLSession.shared.bytes(for: req) else { return }
-                var received = 0
-                do {
-                    for try await _ in bytes {
-                        received += 1
-                        if received >= 262_144 { break }
+        let lanes = [targets.enumerated().filter { $0.offset % 2 == 0 }.map(\.element),
+                     targets.enumerated().filter { $0.offset % 2 == 1 }.map(\.element)]
+        prefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.prefetchTask = nil }
+            await withTaskGroup(of: Void.self) { group in
+                for (laneIndex, lane) in lanes.enumerated() where !lane.isEmpty {
+                    group.addTask { @MainActor [weak self] in
+                        for (position, target) in lane.enumerated() {
+                            guard let self, !Task.isCancelled else { return }
+                            // 队列已换掉的歌不用再备，省插件请求。
+                            guard self.queue.contains(where: { $0.id == target.id })
+                            else { continue }
+                            guard let url = try? await self.resolver.resolve(
+                                song: target, token: quality.rawValue),
+                                  !url.isFileURL else { continue }
+                            // 只有最近的一首预热首字节。
+                            guard laneIndex == 0, position == 0 else { continue }
+                            var req = URLRequest(url: url, timeoutInterval: 10)
+                            req.setValue("bytes=0-262143",
+                                         forHTTPHeaderField: "Range")
+                            guard let (bytes, _) = try? await URLSession.shared
+                                .bytes(for: req) else { continue }
+                            var received = 0
+                            do {
+                                for try await _ in bytes {
+                                    received += 1
+                                    if received >= 262_144 { break }
+                                }
+                            } catch { continue }
+                        }
                     }
-                } catch { return }
+                }
             }
         }
     }
