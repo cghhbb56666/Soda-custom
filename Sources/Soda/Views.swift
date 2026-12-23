@@ -342,8 +342,14 @@ struct CoverImage: View {
 struct MiniPlayerAccessory: ViewModifier {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
-    // 播放页退出照 Coda（用户 2026-12-22 澄清）：从左向右滑、
-    // 整页跟手右移露出首页，所以 cover 背景要透明。
+    @Namespace private var playerTransition
+    // 播放页退出照 Coda（用户 2026-12-23 再次提出右滑做成
+    // Coda 一样）：Coda 用的是系统 zoom 转场——迷你播放器是
+    // matchedTransitionSource、播放页 navigationTransition
+    // (.zoom)，拖动（包括右滑）时系统让整页跟手缩小、缩回
+    // 迷你播放器。以前 Soda 手写右滑位移，跟手和回弹都差一截，
+    // build175 改成和 Coda 同一套；iOS 18 以下没有 zoom，
+    // 继续走 PlayerView 里的手写右滑。
     // Reference behaviour: attach the accessory only while a track is
     // loaded. Leaving tabViewBottomAccessory on with empty content still
     // renders an empty translucent platter above the tab bar when idle,
@@ -356,10 +362,12 @@ struct MiniPlayerAccessory: ViewModifier {
                 if #available(iOS 26.0, *) {
                     content.tabViewBottomAccessory {
                         InlineAwareMiniPlayer { showPlayer = true }
+                            .modifier(PlayerZoomSource(namespace: playerTransition))
                     }
                 } else {
                     content.safeAreaInset(edge: .bottom) {
                         MiniPlayer { showPlayer = true }
+                            .modifier(PlayerZoomSource(namespace: playerTransition))
                             .padding(.bottom, 52)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
@@ -369,7 +377,46 @@ struct MiniPlayerAccessory: ViewModifier {
             }
         }
         .fullScreenCover(isPresented: $showPlayer) {
-            PlayerView().modifier(PlayerPresentationBackground())
+            PlayerView(systemZoomExit: PlayerZoomTransition.isAvailable)
+                .modifier(PlayerPresentationBackground())
+                .modifier(PlayerZoomTransition(namespace: playerTransition))
+        }
+    }
+}
+
+/// Coda 同款 zoom 转场（iOS 18+）：迷你播放器标记为转场源，
+/// 播放页以 zoom 呈现，系统接管拖动退出（右滑/下滑/捏合），
+/// 整页跟手缩回迷你播放器，不再靠手写位移模拟。
+private enum PlayerZoomID {
+    static let surface = "soda.player.surface"
+}
+
+private struct PlayerZoomSource: ViewModifier {
+    let namespace: Namespace.ID
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.matchedTransitionSource(id: PlayerZoomID.surface,
+                                            in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+private struct PlayerZoomTransition: ViewModifier {
+    let namespace: Namespace.ID
+    static var isAvailable: Bool {
+        if #available(iOS 18.0, *) { return true }
+        return false
+    }
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.navigationTransition(
+                .zoom(sourceID: PlayerZoomID.surface, in: namespace))
+        } else {
+            content
         }
     }
 }

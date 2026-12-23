@@ -303,6 +303,11 @@ struct DiscSpin<Content: View>: View {
 }
 
 struct PlayerView: View {
+    /// True when presented with the system zoom transition
+    /// (Coda-style, iOS 18+ from the mini player): the system
+    /// owns the drag-to-dismiss, so the hand-written right-swipe
+    /// below must stand down or the two fight over the finger.
+    var systemZoomExit = false
     @EnvironmentObject var player: Player
     @EnvironmentObject var library: Library
     @Environment(\.dismiss) var dismiss
@@ -424,7 +429,8 @@ struct PlayerView: View {
                     ? metrics.controlsHeight : metrics.utilityHeight) + 32,
                 // Down-swipe closes only from the cover state; in
                 // lyrics/queue/comments a downward drag is scroll.
-                allowDown: panel == .lyrics && !showLyrics))
+                allowDown: panel == .lyrics && !showLyrics),
+                including: systemZoomExit ? .none : .all)
         }
         // Player controls are white on the deepened theme backdrop,
         // whatever the theme's own text colour is.
