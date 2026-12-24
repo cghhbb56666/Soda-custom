@@ -231,7 +231,67 @@ final class Player: ObservableObject {
     /// Tier the current item actually resolved at. The picked
     /// tier stays the ceiling in `quality`; a fallback start
     /// records its lower tier here so cache names stay honest.
-    private(set) var activeQuality: Quality = .master
+    @Published private(set) var activeQuality: Quality = .master
+    /// build184: 音质旁显示实际播放平台（如「母带 · QQ音乐」）。
+    /// 按解析来源定，跨平台兜底时显示真正出声的平台；
+    /// 来源不明时退回歌曲所属平台。
+    @Published private(set) var activePlatformName: String?
+    var qualityPlatformText: String {
+        guard let activePlatformName, !activePlatformName.isEmpty
+        else { return activeQuality.name }
+        return "\(activeQuality.name) · \(activePlatformName)"
+    }
+    static func platformDisplayName(for song: Song) -> String {
+        if song.handle.hasPrefix("plugin:") {
+            let id = song.handle.split(separator: ":").dropFirst().first
+                .map(String.init) ?? ""
+            return platformDisplayName(pluginID: id)
+                ?? platformDisplayName(kind: song.platform)
+        }
+        return platformDisplayName(kind: song.platform)
+    }
+    static func platformDisplayName(kind: Platform) -> String {
+        switch kind {
+        case .qq: return "QQ音乐"
+        case .netease: return "网易云"
+        case .kugou: return "酷狗"
+        case .qishui: return "汽水"
+        case .bodian: return "波点"
+        case .kuwo: return "酷我"
+        case .migu: return "咪咕"
+        case .spotify: return "Spotify"
+        case .youtube: return "YouTube"
+        case .local: return "本地"
+        }
+    }
+    static func platformDisplayName(pluginID: String) -> String? {
+        switch pluginID.lowercased() {
+        case "qq": return "QQ音乐"
+        case "netease": return "网易云"
+        case "kugou": return "酷狗"
+        case "qishui": return "汽水"
+        case "bodian": return "波点"
+        case "kuwo": return "酷我"
+        case "migu": return "咪咕"
+        case "applemusic", "apple": return "Apple Music"
+        case "spotify": return "Spotify"
+        case "bilibili": return "B站"
+        default: return nil
+        }
+    }
+    static func platformDisplayName(source: String, song: Song) -> String {
+        switch source {
+        case "qq-vkey", "qq-public": return "QQ音乐"
+        case "parser-wy": return "网易云"
+        case "parser-kg": return "酷狗"
+        case "parser-kw": return "酷我"
+        case "qishui": return "汽水"
+        case "migu": return "咪咕"
+        case "bili": return "B站"
+        case "local": return "本地"
+        default: return platformDisplayName(for: song)
+        }
+    }
     func applyVolume() { av?.volume = effectiveVolume }
     // Sleep timer: either a deadline or stop after this song.
     @Published var sleepEndsAt: Date?
@@ -519,7 +579,18 @@ final class Player: ObservableObject {
         // system's video request hits a finished file instead of
         // waiting on (or timing out) a first-time render.
         if UIApplication.shared.applicationState == .active, side >= 720 {
-            DynamicCover.shared.prepare(id: id, cover: cover)
+            // build184: 1080 动态封面双视频渲染别跟切歌
+            // 起播抢 CPU。等 6 秒，这首还在播才渲染；
+            // 快速切歌时旧歌的渲染直接作废。
+            let songID = song.id
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                guard let self, self.current?.id == songID,
+                      self.dynamicCover,
+                      UIApplication.shared.applicationState == .active
+                else { return }
+                DynamicCover.shared.prepare(id: id, cover: cover)
+            }
         }
         return entries
     }
@@ -535,7 +606,11 @@ final class Player: ObservableObject {
         motionLookupSongID = song.id
         motionTask?.cancel()
         motionTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+            // build184: 动态封面匹配（联网+导出）延后，
+            // 不跟起播抢资源；切走就作废。
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, !Task.isCancelled,
+                  self.current?.id == song.id else { return }
             let store = MotionCoverStore.shared
             let found: URL?
             if let cached = store.cached(for: song) {
@@ -1012,6 +1087,7 @@ final class Player: ObservableObject {
         wantsPlay = autoplay
         starting = true
         activeQuality = startQuality
+        activePlatformName = Self.platformDisplayName(for: song)
         if countPlay {
             recoveryAttempts = 0; recoveryResumePosition = -1
             shortStreamSeen = nil; shortStreamRecoverySongID = nil
@@ -1067,6 +1143,8 @@ final class Player: ObservableObject {
                 let stream = try await resolver.resolveCrossDetailed(
                     song: song, token: startQuality.rawValue)
                 url = stream.url
+                activePlatformName = Self.platformDisplayName(
+                    source: stream.source, song: song)
                 // The badge shows the tier that actually
                 // arrived, never the tier that was asked for.
                 if let actual = Quality(rawValue: stream.actualToken),
@@ -1077,6 +1155,8 @@ final class Player: ObservableObject {
                 let stream = try await resolver.resolveDetailed(
                     song: song, token: startQuality.rawValue, fresh: fresh)
                 url = stream.url
+                activePlatformName = Self.platformDisplayName(
+                    source: stream.source, song: song)
                 if let actual = Quality(rawValue: stream.actualToken),
                    actual != startQuality {
                     activeQuality = actual
@@ -1822,7 +1902,13 @@ final class Player: ObservableObject {
     /// A paused stream deck does not pre-buffer (readyToPlay is
     /// metadata only), which is exactly where the seam paused.
     private func maybePrepareNext() {
-        let lead = Double(max(NativeSourceConfig.current.preresolveLeadSeconds, 120))
+        // build184: 备播 deck 会真的下载下一首前 15 秒。
+        // 原来提前 120 秒就建 deck 跟当前歌抢带宽；地址
+        // 预解析已由 prefetch 备好，deck 只在最后 50 秒
+        // 建（AutoMix 需要无缝时仍提前）。音质不动。
+        let lead = autoMix
+            ? Double(max(NativeSourceConfig.current.preresolveLeadSeconds, 120))
+            : 50
         guard wantsPlay, isPlaying, !repeatOne, !sleepAfterCurrent, duration > 20,
               duration - position <= lead,
               duration - position > 9,
@@ -1874,7 +1960,7 @@ final class Player: ObservableObject {
             let item = made.item
             // build176: 备播 deck 暂停时也能预缓冲 15 秒，
             // 切过去不用从 0 缓冲。
-            if staged == nil { item.preferredForwardBufferDuration = 15 }
+            if staged == nil { item.preferredForwardBufferDuration = 10 } // build184: 备播少抢带宽，10 秒够无缝切
             await applyEQ(to: item)
             guard !Task.isCancelled, preparedNextID == nextSong.id,
                   current?.id != nextSong.id else {
@@ -2021,7 +2107,7 @@ final class Player: ObservableObject {
         // (prepared deck handover + next resolve + artwork)
         // is the heaviest moment: never start the 30-song
         // pre-resolve in the last stretch of a song.
-        guard isPlaying, duration > 0, bufferedAhead() >= 15,
+        guard isPlaying, duration > 0, position >= 8, bufferedAhead() >= 20, // build184: 起播头 8 秒和缓冲薄时不预解析，先保当前歌
               duration - position > 30,
               prefetchTask == nil, prepareTask == nil,
               let current, queue.count > 1,
@@ -2045,13 +2131,13 @@ final class Player: ObservableObject {
                 add(queue[(idx - distance % n + n) % n])
             }
         }
-        // build176: 只备最近 6 首（下一首/上一首优先），
-        // 原来 30 首两条道一起打插件，当前歌缓冲只有
-        // 3 秒时就开跑，播放和切歌都被拖卡。
+        // build184: 只备最近 3 首（下一首/上一首/下下首）。
+        // build176 的 6 首逐首打插件解析，聚合漫游跨平台
+        // 时仍跟正在播的母带流抢网络和 JS 运行时。
         let targets = Array(ordered.filter { song in
             guard let at = prefetchedAt[song.id] else { return true }
             return now.timeIntervalSince(at) > 600
-        }.prefix(6))
+        }.prefix(3))
         guard !targets.isEmpty else { return }
         if prefetchedAt.count > 200 {
             prefetchedAt = prefetchedAt.filter {
@@ -2070,7 +2156,7 @@ final class Player: ObservableObject {
                         for (position, target) in lane.enumerated() {
                             guard let self, !Task.isCancelled else { return }
                             if self.starting
-                                || self.bufferedAhead() < 8
+                                || self.bufferedAhead() < 12
                                 || (self.duration > 0
                                     && self.duration - self.position < 20) {
                                 // 当前歌缓冲变薄就让路，
@@ -2091,18 +2177,14 @@ final class Player: ObservableObject {
                                   !url.isFileURL else { continue }
                             // 只有最近的一首预热首字节。
                             guard laneIndex == 0, position == 0 else { continue }
+                            // build184: 原来逐字节 async 迭代
+                            // 262144 次且跑在主线程任务里，
+                            // 预热本身就把播放页拖卡。整段
+                            // 下载丢弃即可，CDN 边缘已热。
                             var req = URLRequest(url: url, timeoutInterval: 10)
                             req.setValue("bytes=0-262143",
                                          forHTTPHeaderField: "Range")
-                            guard let (bytes, _) = try? await URLSession.shared
-                                .bytes(for: req) else { continue }
-                            var received = 0
-                            do {
-                                for try await _ in bytes {
-                                    received += 1
-                                    if received >= 262_144 { break }
-                                }
-                            } catch { continue }
+                            _ = try? await URLSession.shared.data(for: req)
                         }
                     }
                 }
@@ -2267,6 +2349,13 @@ final class Player: ObservableObject {
             // rest fills in on the next foreground write.
             let image: UIImage?
             if UIApplication.shared.applicationState == .active {
+                // build184: 高清封面多尺寸试探延后 1.5 秒，
+                // 先让音频流把缓冲垫起来。已有缓存图时
+                // peek 已同步上屏，不受影响。
+                if CoverCache.shared.peek(song.cover, large: true) == nil {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard self.current?.id == song.id else { return }
+                }
                 image = await CoverCache.shared.image(for: song.cover, large: true)
             } else {
                 image = CoverCache.shared.peek(song.cover, large: true)

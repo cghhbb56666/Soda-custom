@@ -1856,7 +1856,7 @@ struct PlayerView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-                Text(player.quality.name)
+                Text(player.qualityPlatformText)
                     .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(text)
@@ -1875,7 +1875,7 @@ struct PlayerView: View {
                 lineWidth: 0.6))
             .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
-        .accessibilityLabel("选择音质，当前\(player.quality.name)，拿不到时自动降档")
+        .accessibilityLabel("选择音质，当前\(player.qualityPlatformText)，拿不到时自动降档")
     }
 
     private func styledScrubber(metrics: AppleControlMetrics, fill: Color,
@@ -2276,7 +2276,7 @@ struct PlayerView: View {
                     Text("正在播放")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(cream)
-                    Text("黑胶唱片 · \(player.quality.name)")
+                    Text("黑胶唱片 · \(player.qualityPlatformText)")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.55))
                 }
@@ -2602,7 +2602,7 @@ struct PlayerView: View {
                         }
                     }
                     if !song.album.isEmpty {
-                        Text("\(song.album) · \(player.quality.name)")
+                        Text("\(song.album) · \(player.qualityPlatformText)")
                             .font(.system(size: 14 * s))
                             .foregroundStyle(.white.opacity(0.5))
                             .lineLimit(1)
@@ -2701,8 +2701,8 @@ struct PlayerView: View {
                         .lineLimit(1).minimumScaleFactor(0.6)
                     artistButton(song, font: .system(size: 17 * s),
                                  color: cream.opacity(0.85))
-                    Text(song.album.isEmpty ? "\(player.quality.name)"
-                         : "《\(song.album)》 · \(player.quality.name)")
+                    Text(song.album.isEmpty ? "\(player.qualityPlatformText)"
+                         : "《\(song.album)》 · \(player.qualityPlatformText)")
                         .font(.system(size: 14 * s))
                         .foregroundStyle(cream.opacity(0.65))
                         .lineLimit(1)
@@ -3264,7 +3264,7 @@ private struct PlayerScrubber: View {
             HStack(spacing: 4) {
                 Image(systemName: "waveform")
                     .font(.system(size: 10, weight: .semibold))
-                Text(player.quality.name)
+                Text(player.qualityPlatformText)
                     .font(.system(size: 11, weight: .semibold))
             }
             .foregroundStyle(.white)
@@ -3278,7 +3278,7 @@ private struct PlayerScrubber: View {
             .overlay(Capsule().strokeBorder(glassRim, lineWidth: 0.6))
             .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
-        .accessibilityLabel("选择音质，当前\(player.quality.name)，拿不到时自动降档")
+        .accessibilityLabel("选择音质，当前\(player.qualityPlatformText)，拿不到时自动降档")
     }
 
     private static func timeText(_ s: Double) -> String {

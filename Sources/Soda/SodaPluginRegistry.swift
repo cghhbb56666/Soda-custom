@@ -459,7 +459,7 @@ final class SodaPluginRegistry: ObservableObject {
         let level = order.first { declared.contains($0) } ?? "master"
         guard let value = try? await runtime.invoke(
             source: platform.id, capability: "playback.audio@1",
-            member: "getAudioSource", [item, .string(level)], timeout: 20)
+            member: "getAudioSource", [item, .string(level)], timeout: 10) // build184: 与原生线竞速，不再独占切歌等待
         else { return nil }
         let text = value["url"]?.string ?? value["address"]?.string
             ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
@@ -516,7 +516,7 @@ final class SodaPluginRegistry: ObservableObject {
             let level = order.first { declared.contains($0) } ?? "lossless"
             guard let value = try? await runtime.invoke(
                 source: platform.id, capability: "playback.audio@1",
-                member: "getAudioSource", [item, .string(level)], timeout: 30)
+                member: "getAudioSource", [item, .string(level)], timeout: 12) // build184: 兜底也不拖半分钟
             else { continue }
             let text = value["url"]?.string ?? value["address"]?.string
                 ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
@@ -817,7 +817,7 @@ final class SodaPluginRegistry: ObservableObject {
         return result.shuffled()
     }
 
-    /// 聚合漫游专用拉歌：单平台最多等 12 秒。漫游/每日内部
+    /// 聚合漫游专用拉歌：单平台最多等 8 秒（build184）。漫游/每日内部
     /// 是串行链（漫游流→推荐→首页补歌→逐个歌单），每步插件
     /// 调用上限 20 秒，一个平台慢就能拖几分钟；聚合漫游等
     /// 全部平台拉完才播，表现为点开一直卡（build176 实测）。
@@ -829,7 +829,7 @@ final class SodaPluginRegistry: ObservableObject {
                       : await self.roamingSongs(platformID: platformID)
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                try? await Task.sleep(nanoseconds: 8_000_000_000) // build184: 后到平台别久抢播放带宽
                 return nil
             }
             let first = await group.next() ?? nil

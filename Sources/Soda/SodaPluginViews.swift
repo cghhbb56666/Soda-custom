@@ -430,7 +430,7 @@ struct CodaCardsSection: View {
                         }
                     } else if player.playbackContext.source
                                 == "aggregate-roam",
-                              player.queue.count < 90 {
+                              player.queue.count < 60 { // build184: 队列封顶 60
                         // 后到平台的歌交错插进未播部分，保持
                         // 跨平台混播，不打断正在播的这首。
                         let existing = Set(player.queue.map(key))
@@ -456,9 +456,17 @@ struct CodaCardsSection: View {
                             }
                             i += 1
                         }
-                        upcoming = Array(merged.prefix(90 - played.count))
+                        upcoming = Array(merged.prefix(60 - played.count))
                         player.setQueue(played + upcoming,
                                         source: "aggregate-roam")
+                    }
+                    // build184: 已经开播且队列够长，就取消
+                    // 还没回来的平台。原来等全部平台拉完
+                    // （最长 12 秒）一直跟正在播的歌抢插件
+                    // 和网络，聚合漫游一开就卡。
+                    if (started || append), player.queue.count >= 60 {
+                        group.cancelAll()
+                        break
                     }
                 }
             }
