@@ -293,7 +293,15 @@ final class CoverCache {
             text = text.replacingOccurrences(of: "{size}", with: size)
             swap("(stdmusic/)[0-9]+(/)", "${1}" + size + "${2}")
         } else if text.contains("kuwo") {
-            swap("(albumcover/)[0-9]+(/)", "${1}500${2}")
+            swap("(albumcover/)[0-9]+(/)", large ? "${1}800${2}" : "${1}500${2}")
+        } else if text.contains("mzstatic.com") {
+            // Apple Music artwork: .../300x300bb.jpg -> 1200 for big art.
+            swap("[0-9]+x[0-9]+bb", large ? "1200x1200bb" : "500x500bb")
+        } else if text.contains("douyinpic.com") || text.contains("byteimg.com") {
+            // Qishui/Douyin CDN resize params arrive at list size.
+            let size = large ? "1080" : "500"
+            swap("resize:[0-9]+:[0-9]+", "resize:" + size + ":" + size)
+            swap("c5_[0-9]+x[0-9]+", "c5_" + size + "x" + size)
         }
         return URL(string: text)
     }

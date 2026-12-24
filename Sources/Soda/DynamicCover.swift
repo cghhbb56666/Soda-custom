@@ -21,13 +21,21 @@ final class DynamicCover {
     }
 
     /// Animated artwork entries for nowPlayingInfo (1:1 + 3:4).
+    /// 1080 wide: the lock screen expands the 3:4 variant across a
+    /// ~1179px-wide display, so the old 720 render was upscaled
+    /// ~1.6x and read as blurry (user screenshot 2026-12-24). The
+    /// source cover side is part of the artwork ID: a video first
+    /// rendered from a small list-size peek must not be served
+    /// forever once the HD cover lands (the cached file is keyed
+    /// by this ID, so a rebuilt entry previously hit the old file).
     func entries(id: String, cover: UIImage) -> [String: Any] {
         var out: [String: Any] = [:]
+        let side = Int(max(cover.size.width, cover.size.height))
         for (key, suffix, w, h) in [
-            (MPNowPlayingInfoProperty1x1AnimatedArtwork, "1x1", 720, 720),
-            (MPNowPlayingInfoProperty3x4AnimatedArtwork, "3x4", 720, 960),
+            (MPNowPlayingInfoProperty1x1AnimatedArtwork, "1x1", 1080, 1080),
+            (MPNowPlayingInfoProperty3x4AnimatedArtwork, "3x4", 1080, 1440),
         ] where MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys.contains(key) {
-            let artworkID = "\(id)-hd-v3-\(suffix)"
+            let artworkID = "\(id)-hd-v4-\(side)-\(suffix)"
             let preview = Self.cropped(cover, aspect: CGFloat(w) / CGFloat(h))
             out[key] = MPMediaItemAnimatedArtwork(
                 artworkID: artworkID,
@@ -108,7 +116,7 @@ final class DynamicCover {
     func previewImage(forVideo url: URL) async -> UIImage? {
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 720, height: 960)
+        generator.maximumSize = CGSize(width: 1080, height: 1440)
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5,
                                                         preferredTimescale: 600)
@@ -125,7 +133,7 @@ final class DynamicCover {
                                       transform: CGAffineTransform,
                                       sourceSize: CGSize,
                                       to destination: URL) async -> Bool {
-        let renderSize = CGSize(width: 720, height: 960)
+        let renderSize = CGSize(width: 1080, height: 1440)
         let scale = max(renderSize.width / sourceSize.width,
                         renderSize.height / sourceSize.height)
         let translate = CGAffineTransform(
@@ -182,8 +190,9 @@ final class DynamicCover {
     /// Render both variants ahead of the system's request so its
     /// video handler answers with a finished file immediately.
     func prepare(id: String, cover: UIImage) {
-        for (suffix, w, h) in [("1x1", 720, 720), ("3x4", 720, 960)] {
-            videoURL(artworkID: "\(id)-hd-v3-\(suffix)", cover: cover, width: w, height: h) { _ in }
+        let side = Int(max(cover.size.width, cover.size.height))
+        for (suffix, w, h) in [("1x1", 1080, 1080), ("3x4", 1080, 1440)] {
+            videoURL(artworkID: "\(id)-hd-v4-\(side)-\(suffix)", cover: cover, width: w, height: h) { _ in }
         }
     }
 
@@ -194,7 +203,7 @@ final class DynamicCover {
         // the cache forever: only a plausibly complete file counts.
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? nil
         if let size, size > 64 * 1024 { completion(url); return }
-        // Rendering 180 frames of 720x960 while locked is heavy
+        // Rendering 180 frames of 1080x1440 while locked is heavy
         // CPU and memory work in the background and gets the
         // process killed mid-song. A missing loop is only built
         // in the foreground; locked, the still cover stands.
@@ -244,7 +253,7 @@ final class DynamicCover {
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: width, AVVideoHeightKey: height,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 2_500_000,
+                    AVVideoAverageBitRateKey: 6_000_000,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                 ],
                 AVVideoColorPropertiesKey: [

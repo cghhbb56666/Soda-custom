@@ -406,6 +406,10 @@ final class Player: ObservableObject {
     private var starting = false
     private let resolver = NativeSourceProvider()
     private var artworkCache: [String: MPMediaItemArtwork] = [:]
+    /// Cover side each cached artwork was built from, so a small
+    /// peek never pins soft art and an HD cover is not re-rendered
+    /// on every now-playing write.
+    private var artworkCoverSide: [String: CGFloat] = [:]
     /// Now Playing session bound to the playing AVPlayer: the
     /// system surfaces (lock screen, Dynamic Island, animated
     /// artwork) associate with the app through it. Metadata and
@@ -514,7 +518,7 @@ final class Player: ObservableObject {
         // Render both loop videos now, in the background, so the
         // system's video request hits a finished file instead of
         // waiting on (or timing out) a first-time render.
-        if UIApplication.shared.applicationState == .active {
+        if UIApplication.shared.applicationState == .active, side >= 720 {
             DynamicCover.shared.prepare(id: id, cover: cover)
         }
         return entries
@@ -2221,12 +2225,17 @@ final class Player: ObservableObject {
         publishedDuration = total; publishedPlaying = isPlaying
         // Lock screen cover: artwork must ride in
         // the same info write, never dropped then re-added async.
-        if let art = artworkCache[current.id] {
-            info[MPMediaItemPropertyArtwork] = art
-        } else if let img = CoverCache.shared.peek(current.cover, large: true) ?? CoverCache.shared.peek(current.cover) {
+        let peeked = CoverCache.shared.peek(current.cover, large: true)
+            ?? CoverCache.shared.peek(current.cover)
+        if let img = peeked,
+           artworkCache[current.id] == nil
+            || (artworkCoverSide[current.id] ?? 0) < max(img.size.width, img.size.height) * 0.9 {
             let art = Self.makeArtwork(img)
-            if artworkCache.count > 24 { artworkCache.removeAll() }
+            if artworkCache.count > 8 { artworkCache.removeAll(); artworkCoverSide.removeAll() }
             artworkCache[current.id] = art
+            artworkCoverSide[current.id] = max(img.size.width, img.size.height)
+            info[MPMediaItemPropertyArtwork] = art
+        } else if let art = artworkCache[current.id] {
             info[MPMediaItemPropertyArtwork] = art
         }
         // Dynamic cover rides in this same first write, never
@@ -2265,9 +2274,15 @@ final class Player: ObservableObject {
             }
             guard let image, self.current?.id == song.id else { return }
             var merged = infoCenter.nowPlayingInfo ?? info
-            let art = Self.makeArtwork(image)
-            if self.artworkCache.count > 24 { self.artworkCache.removeAll() }
-            self.artworkCache[song.id] = art; merged[MPMediaItemPropertyArtwork] = art
+            let side = max(image.size.width, image.size.height)
+            if self.artworkCache[song.id] == nil
+                || (self.artworkCoverSide[song.id] ?? 0) < side * 0.9 {
+                let art = Self.makeArtwork(image)
+                if self.artworkCache.count > 8 { self.artworkCache.removeAll(); self.artworkCoverSide.removeAll() }
+                self.artworkCache[song.id] = art
+                self.artworkCoverSide[song.id] = side
+                merged[MPMediaItemPropertyArtwork] = art
+            }
             if self.dynamicCover,
                UIApplication.shared.applicationState == .active
                 || self.animatedCache[song.id] != nil {
@@ -2295,10 +2310,13 @@ final class Player: ObservableObject {
         }
     }
     private static func makeArtwork(_ image: UIImage) -> MPMediaItemArtwork {
-        // 512 at scale 1: the default renderer multiplies by the
-        // screen scale, so a 1024 cap became a ~3072px bitmap
-        // cached per song on the lock-screen path.
-        let side = max(min(max(image.size.width, image.size.height), 512), 1)
+        // 1080 at scale 1 (the default renderer multiplies by the
+        // screen scale, so a cap here is the true pixel side):
+        // the lock screen expands artwork across a ~1179px-wide
+        // display, and the old 512 cap was upscaled >2x and read
+        // as blurry (user screenshot 2026-12-24). The artwork
+        // cache is capped at 8 songs to bound the bitmap memory.
+        let side = max(min(max(image.size.width, image.size.height), 1080), 1)
         let size = CGSize(width: side, height: side)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
