@@ -380,70 +380,94 @@ struct CodaCardsSection: View {
         let sourceByID = aggregateSourceByID
         busyCard = "aggregate-roam"
         Task {
-            let perPlatform = await withTaskGroup(
-                of: (Int, [Song]).self) { group in
-                for (index, platform) in platforms.enumerated() {
-                    group.addTask {
-                        let songs = sourceByID[platform.id] == "daily"
-                            ? await registry.dailySongs(
-                                platformID: platform.id)
-                            : await registry.roamingSongs(
-                                platformID: platform.id)
-                        return (index, songs)
-                    }
-                }
-                var collected: [[Song]] =
-                    Array(repeating: [], count: platforms.count)
-                for await (index, songs) in group {
-                    collected[index] = songs
-                }
-                return collected
-            }
-            // 交错：每轮各平台取一首，同一首歌（歌名+歌手）只留第一次。
-            var mixed: [Song] = []
+            // build177: 先到先播。原来等全部平台拉完、交错完
+            // 才出声，一个平台慢（补歌链逐个拉歌单）整条聚合
+            // 漫游就卡在转圈。改成哪个平台先回来先播，后回来
+            // 的交错插进还没播的队列；单平台 12 秒超时放弃
+            // 这一批（registry.aggregateSongs）。音质不动。
             var seen = Set<String>()
-            var round = 0
-            while mixed.count < 60 {
-                var added = false
-                for songs in perPlatform where round < songs.count {
-                    let song = songs[round]
-                    let key = song.name.lowercased() + "|"
-                        + song.artist.lowercased()
-                    if seen.insert(key).inserted {
-                        mixed.append(song)
-                        added = true
+            var started = false
+            var appendedCount = 0
+            func key(_ song: Song) -> String {
+                song.name.lowercased() + "|" + song.artist.lowercased()
+            }
+            func freshBatch(_ songs: [Song]) -> [Song] {
+                var batch: [Song] = []
+                for song in songs where seen.insert(key(song)).inserted {
+                    batch.append(song)
+                }
+                // 不喜欢的歌不进聚合漫游（设置页可清除记录）。
+                return feedbackStore.feedback.filterSongs(batch, now: Date())
+            }
+            await withTaskGroup(of: [Song].self) { group in
+                for platform in platforms {
+                    group.addTask { @MainActor in
+                        await registry.aggregateSongs(
+                            platformID: platform.id,
+                            daily: sourceByID[platform.id] == "daily")
                     }
                 }
-                if !added && perPlatform.allSatisfy({ round >= $0.count }) {
-                    break
+                for await songs in group {
+                    let batch = freshBatch(songs)
+                    guard !batch.isEmpty else { continue }
+                    if append {
+                        let existing = Set(player.queue.map(key))
+                        let extra = batch.filter {
+                            !existing.contains(key($0))
+                        }
+                        guard !extra.isEmpty else { continue }
+                        player.setQueue(player.queue + extra,
+                                        source: "aggregate-roam")
+                        appendedCount += extra.count
+                    } else if !started {
+                        started = true
+                        busyCard = nil
+                        showAggregateSettings = false
+                        if let first = batch.first {
+                            player.play(first, in: batch,
+                                        source: "aggregate-roam")
+                        }
+                    } else if player.playbackContext.source
+                                == "aggregate-roam",
+                              player.queue.count < 90 {
+                        // 后到平台的歌交错插进未播部分，保持
+                        // 跨平台混播，不打断正在播的这首。
+                        let existing = Set(player.queue.map(key))
+                        let extra = batch.filter {
+                            !existing.contains(key($0))
+                        }
+                        guard !extra.isEmpty else { continue }
+                        let currentIndex = player.queue.firstIndex {
+                            $0.id == player.current?.id
+                        } ?? -1
+                        let played = Array(
+                            player.queue.prefix(currentIndex + 1))
+                        var upcoming = Array(
+                            player.queue.dropFirst(currentIndex + 1))
+                        var merged: [Song] = []
+                        var i = 0
+                        while i < upcoming.count || i < extra.count {
+                            if i < upcoming.count {
+                                merged.append(upcoming[i])
+                            }
+                            if i < extra.count {
+                                merged.append(extra[i])
+                            }
+                            i += 1
+                        }
+                        upcoming = Array(merged.prefix(90 - played.count))
+                        player.setQueue(played + upcoming,
+                                        source: "aggregate-roam")
+                    }
                 }
-                round += 1
             }
-            // 不喜欢的歌不进聚合漫游（设置页可清除记录）。
-            mixed = feedbackStore.feedback.filterSongs(mixed, now: Date())
             busyCard = nil
-            guard !mixed.isEmpty else {
+            if append {
+                message = appendedCount > 0
+                    ? "已续播一批 \(appendedCount) 首"
+                    : "这一批和队列里重复了，再点一次续播"
+            } else if !started {
                 message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
-                return
-            }
-            if append, !player.queue.isEmpty {
-                let existing = Set(player.queue.map {
-                    $0.name.lowercased() + "|" + $0.artist.lowercased()
-                })
-                let extra = mixed.filter {
-                    !existing.contains($0.name.lowercased() + "|"
-                                       + $0.artist.lowercased())
-                }
-                if extra.isEmpty {
-                    message = "这一批和队列里重复了，再点一次续播"
-                } else {
-                    player.setQueue(player.queue + extra,
-                                    source: "aggregate-roam")
-                    message = "已续播一批 \(extra.count) 首"
-                }
-            } else if let first = mixed.first {
-                showAggregateSettings = false
-                player.play(first, in: mixed, source: "aggregate-roam")
             }
         }
     }

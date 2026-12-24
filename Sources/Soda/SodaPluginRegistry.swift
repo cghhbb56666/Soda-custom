@@ -817,6 +817,27 @@ final class SodaPluginRegistry: ObservableObject {
         return result.shuffled()
     }
 
+    /// 聚合漫游专用拉歌：单平台最多等 12 秒。漫游/每日内部
+    /// 是串行链（漫游流→推荐→首页补歌→逐个歌单），每步插件
+    /// 调用上限 20 秒，一个平台慢就能拖几分钟；聚合漫游等
+    /// 全部平台拉完才播，表现为点开一直卡（build176 实测）。
+    /// 超时就放弃这个平台这一批，其它平台先播。
+    func aggregateSongs(platformID: String, daily: Bool) async -> [Song] {
+        await withTaskGroup(of: [Song]?.self) { group in
+            group.addTask { @MainActor in
+                daily ? await self.dailySongs(platformID: platformID)
+                      : await self.roamingSongs(platformID: platformID)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? []
+        }
+    }
+
     /// 每日：进列表自己挑，和漫游不是一回事。每日推荐优先，
     /// 英文歌屏蔽后不够一页（Apple 实测只剩 1 首）就去首页
     /// 栏目/华语歌单补中文歌，凑够再显示。
