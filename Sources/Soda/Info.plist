@@ -33,6 +33,14 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>com.haostudio.soda</string>
+			<key>CFBundleURLSchemes</key>
+			<array><string>soda</string></array>
+		</dict>
+	</array>
 	<key>NSPhotoLibraryAddUsageDescription</key><string>把生成的听歌报告和回忆卡片保存到相册。</string>
 	<!-- 汽水插件的签名服务是 http 明文（103.236.75.83:8899），
 	     不放行 ATS 就被 iOS 拦，汽水漫游/听歌模式永远拉不到歌

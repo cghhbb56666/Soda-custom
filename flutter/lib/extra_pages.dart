@@ -34,10 +34,10 @@ Widget _extraScaffold(
             )
           : null,
       leadingWidth: showBack ? 68 : null,
-      title: Text(
-        title,
-        style: SodaType.headline(Theme.of(context).colorScheme.onSurface),
-      ),
+      // No top bar title anywhere: only the floating
+      // icons. The page name lives in its content header;
+      // `title` stays as the page's semantic label.
+      title: Semantics(label: title, child: const SizedBox.shrink()),
       actions: actions,
     ),
     body: SodaBackground(
@@ -721,7 +721,7 @@ class _ReportPageState extends State<ReportPage> {
               ImageFiltered(
                 imageFilter: ImageFilter.blur(sigmaX: 36, sigmaY: 36),
                 child: Image.network(
-                  topCover,
+                  sodaCoverUrl(topCover)!,
                   fit: BoxFit.cover,
                   cacheWidth: 1080,
                   errorBuilder: (_, __, ___) => const SizedBox.shrink(),
@@ -2366,7 +2366,7 @@ class _CarPageState extends State<CarPage> {
                   child: ImageFiltered(
                     imageFilter: ImageFilter.blur(sigmaX: 60, sigmaY: 60),
                     child: Image.network(
-                      song.cover!,
+                      sodaCoverUrl(song.cover)!,
                       fit: BoxFit.cover,
                       cacheWidth: 1080,
                       errorBuilder: (_, __, ___) => const SizedBox.shrink(),
@@ -2553,7 +2553,7 @@ class DiagnosticsPage extends StatelessWidget {
                     color: context.sodaAccent,
                   ),
                   title: const Text('Soda'),
-                  subtitle: const Text('版本 0.1.0'),
+                  subtitle: const Text('版本 0.1.1'),
                 ),
                 ListTile(
                   leading:

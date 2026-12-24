@@ -243,10 +243,6 @@ class Soda30Data extends ChangeNotifier {
   /// Past radio stations, newest first, capped at 20.
   final List<RadioHistoryEntry> radioHistory = [];
 
-  /// Cover Flow library category last browsed, and the centre
-  /// position remembered per mode/category key.
-  int coverFlowCategory = 0;
-  final Map<String, int> coverFlowPositions = {};
   bool _loaded = false;
   Future<void> _saveChain = Future.value();
 
@@ -314,14 +310,6 @@ class Soda30Data extends ChangeNotifier {
         for (final e in (j['radioHistory'] as List? ?? const []))
           if (RadioHistoryEntry.fromJson(e) case final entry?) entry,
       ]);
-    coverFlowCategory =
-        j['coverFlowCategory'] is num ? (j['coverFlowCategory'] as num).toInt() : 0;
-    coverFlowPositions.clear();
-    if (j['coverFlowPositions'] is Map) {
-      (j['coverFlowPositions'] as Map).forEach((k, v) {
-        if (v is num) coverFlowPositions['$k'] = v.toInt();
-      });
-    }
   }
 
   static List<String> _stringList(dynamic v) => v is List
@@ -345,8 +333,6 @@ class Soda30Data extends ChangeNotifier {
         'dailySongs': dailySongs.map((s) => s.toJson()).toList(),
         'favoriteMoods': favoriteMoods.toList(),
         'radioHistory': radioHistory.map((e) => e.toJson()).toList(),
-        'coverFlowCategory': coverFlowCategory,
-        'coverFlowPositions': coverFlowPositions,
       };
 
   Future<void> save() {
@@ -457,13 +443,6 @@ class Soda30Data extends ChangeNotifier {
     save();
   }
 
-  void rememberCoverFlow({int? category, String? key, int? position}) {
-    if (category != null) coverFlowCategory = category;
-    if (key != null && position != null) {
-      coverFlowPositions[key] = position;
-    }
-    save();
-  }
 
   /// Privacy: erase the timed records behind one memory shelf.
   /// Likes, playlists and play counts are untouched; only the
@@ -2086,15 +2065,15 @@ class SodaHomePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListView(
-      padding: const EdgeInsets.only(top: SodaLayout.sm),
+      padding: const EdgeInsets.only(top: SodaLayout.sm, bottom: 24),
       children: [
         const PageHeader(
-          eyebrow: 'Soda · Home',
-          title: 'Soda',
-          subtitle: 'Soda Now、智能发现、电台、心情和你的听歌洞察都在这里。',
+          eyebrow: 'SODA · YOUR MUSIC SPACE',
+          title: '发现属于你的音乐',
+          subtitle: '从最近播放开始，也可以探索新的声音与灵感。',
         ),
-        const SizedBox(height: SodaLayout.lg),
-        Soda30EntrySection(store: store, player: player, title: '开始听'),
+        const SizedBox(height: SodaLayout.xl),
+        Soda30EntrySection(store: store, player: player, title: '快速开始'),
         const SizedBox(height: SodaLayout.xxl),
         const Padding(
           padding: EdgeInsets.symmetric(horizontal: SodaLayout.inset),
@@ -2473,10 +2452,7 @@ class _DiscoveryPageState extends State<DiscoveryPage> {
               soda30Note(context, '推荐按你的播放次数、喜欢和不喜欢记录排序；点拇指会记住并减少这类推荐。'),
               const SizedBox(height: SodaLayout.lg),
               if (loading)
-                const Padding(
-                  padding: EdgeInsets.all(32),
-                  child: Center(child: CircularProgressIndicator()),
-                )
+                const SodaLoadingState()
               else if (songs.isEmpty)
                 Column(
                   children: [
@@ -3327,10 +3303,7 @@ class _MoodDetailPageState extends State<MoodDetailPage> {
               ),
               const SizedBox(height: SodaLayout.lg),
               if (loading)
-                const Padding(
-                  padding: EdgeInsets.all(32),
-                  child: Center(child: CircularProgressIndicator()),
-                )
+                const SodaLoadingState()
               else if (songs.isEmpty)
                 Column(children: [
                   SodaEmptyState(

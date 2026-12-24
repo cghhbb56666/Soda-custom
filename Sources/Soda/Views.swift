@@ -21,14 +21,20 @@ struct ContentView: View {
     @AppStorage("soda.onboardingDone") private var onboardingDone = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showOnboarding = false
+    @State private var deepLink: SodaDeepLink?
+    @Environment(\.scenePhase) private var scenePhase
     var body: some View {
         tabInterface
         .modifier(PluginInterfaceHost())
         .background { ThemeBackground() }
+        // Opaque bar: a translucent tab bar composites the
+        // scrolling list under it every frame.
         .toolbarBackground(themeStore.palette.background, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
         .overlay(alignment: .top) {
-            if let song = player.downloadSongs.values.first,
+            if let song = player.downloadSongs.values
+                .sorted(by: { $0.id < $1.id })
+                .first(where: { player.downloadProgress[$0.id] != nil }),
                let fraction = player.downloadProgress[song.id] {
                 HStack(spacing: 8) {
                     if fraction >= 0 {
@@ -43,12 +49,45 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity).padding(.horizontal, 16)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(
+                    Color.primary.opacity(0.08),
+                    lineWidth: SodaElevation.hairline))
+                .shadow(color: .black.opacity(
+                            SodaElevation.floatingShadowOpacity),
+                        radius: SodaElevation.floatingShadowRadius,
+                        y: SodaElevation.floatingShadowY)
                 .padding(.top, 6)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("正在下载\(song.name)")
+                .accessibilityValue(fraction >= 0
+                    ? "\(Int(min(max(fraction, 0), 1) * 100))%"
+                    : "正在获取下载进度")
             }
         }
         .modifier(MiniPlayerAccessory(showPlayer: $showPlayer))
         .animation(SodaMotion.animation(reduceMotion: reduceMotion, kind: .emphasis), value: player.current != nil)
         .sheet(isPresented: $showOnboarding) { OnboardingView().sodaBottomSheet(.large) }
+        .sheet(item: $deepLink) { link in
+            switch link {
+            case .artist(let hit):
+                NavigationStack { ArtistView(artist: hit) }.sodaBottomSheet(.large)
+            case .album(let hit):
+                NavigationStack { AlbumView(album: hit) }.sodaBottomSheet(.large)
+            case .playlist(let hit):
+                NavigationStack { PlaylistHitView(hit: hit) }.sodaBottomSheet(.large)
+            case .ownPlaylist(let list):
+                NavigationStack { SharedPlaylistView(playlist: list) }.sodaBottomSheet(.large)
+            case .song:
+                EmptyView()
+            }
+        }
+        .onOpenURL { url in
+            guard let link = SodaDeepLink.parse(url) else { return }
+            openShared(link)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { checkClipboardShare() }
+        }
         .alert("播放失败", isPresented: Binding(get: { player.error != nil && !showPlayer }, set: { if !$0 { player.error = nil } })) {
             Button("一键换线") { player.switchSource() }
             Button("好", role: .cancel) { player.error = nil }
@@ -68,10 +107,49 @@ struct ContentView: View {
             // launch until an export happened and "稍后" recorded
             // nothing, so it could never be dismissed. The backup
             // entry and its due hint stay in 我的.
+            checkClipboardShare()
             if UserDefaults.standard.bool(forKey: "soda.weeklyReport") {
                 library.scheduleWeeklyReport()
             }
         }
+    }
+
+    private func openShared(_ link: SodaDeepLink) {
+        if case .song(let song) = link {
+            player.play(song, in: [song], source: "share")
+            showPlayer = true
+        } else {
+            deepLink = link
+        }
+    }
+
+    /// WeChat blocks every share-page domain tried, so
+    /// sharing there rides a copy code: the recipient
+    /// copies the share text, opens Soda, and the code
+    /// is read off the clipboard here. The pasteboard
+    /// change count gates the read so it happens once
+    /// per copy, never on every foreground, and our
+    /// own just-shared code is skipped.
+    private func checkClipboardShare() {
+        let defaults = UserDefaults.standard
+        let count = UIPasteboard.general.changeCount
+        guard count != defaults.integer(
+            forKey: "soda.shareClipboardChange") else { return }
+        defaults.set(count, forKey: "soda.shareClipboardChange")
+        guard let text = UIPasteboard.general.string,
+              text.contains("SODA口令"),
+              let link = SodaDeepLink.parse(text: text)
+        else { return }
+        let code = text.components(separatedBy: "SODA口令")
+            .last ?? ""
+        guard !code.contains(
+                defaults.string(forKey: "soda.shareLastShared")
+                    ?? "\u{1}"),
+              defaults.string(
+                forKey: "soda.shareClipboardHandled") != code
+        else { return }
+        defaults.set(code, forKey: "soda.shareClipboardHandled")
+        openShared(link)
     }
 
     // Offline covers the page instead of replacing it, so search
@@ -395,6 +473,19 @@ struct CoverImage: View {
     }
 }
 
+private struct PlayerTransitionSource: ViewModifier {
+    var transition: Namespace.ID?
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), let transition {
+            content.matchedTransitionSource(
+                id: "sodaPlayerSurface", in: transition)
+        } else {
+            content
+        }
+    }
+}
+
 struct MiniPlayerAccessory: ViewModifier {
     @EnvironmentObject var player: Player
     @Binding var showPlayer: Bool
@@ -522,6 +613,13 @@ struct SongRow: View {
     /// recorded once in the event stream. Plain lists leave it
     /// nil so library plays never inflate the profile.
     var recommendationSource: String? = nil
+    /// Artist ranking rows name the album under the title
+    /// instead of repeating the artist.
+    var subtitleOverride: String? = nil
+    /// Ranking rows end in an ellipsis menu (the same
+    /// actions as the long-press menu) instead of the
+    /// duration and heart.
+    var ellipsisMenu = false
     @State private var message: String?
     // One sheet slot for the whole row: three separate sheet
     // modifiers on every row made long lists carry hundreds of
@@ -545,6 +643,51 @@ struct SongRow: View {
         }
         player.play(song, in: list)
     }
+    @ViewBuilder
+    private var rowMenuItems: some View {
+        Button { player.playNext(song); message = "已设为下一首播放" } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Button { library.toggleLike(song) } label: { Label(library.isLiked(song) ? "取消喜欢" : "我喜欢", systemImage: "heart") }
+        ForEach(library.playlists) { playlist in
+            Button { library.addToPlaylist(playlist.id, song: song) } label: {
+                Label("加入「\(playlist.name)」", systemImage: "plus")
+            }
+        }
+        Button {
+            Task {
+                let name = song.artist.components(separatedBy: CharacterSet(charactersIn: "/、&")).first ?? song.artist
+                if let hit = await SearchService.searchArtists(name.trimmingCharacters(in: .whitespaces)).first {
+                    rowSheet = .artist(hit)
+                } else { message = "没找到歌手页" }
+            }
+        } label: { Label("看歌手", systemImage: "person") }
+        if !song.album.isEmpty {
+            Button {
+                Task {
+                    if let hit = await SearchService.searchAlbums(song.album).first {
+                        rowSheet = .album(hit)
+                    } else { message = "没找到专辑页" }
+                }
+            } label: { Label("看专辑", systemImage: "square.stack") }
+        }
+        Button { player.switchSource(song, in: list) } label: {
+            Label("换条线路播", systemImage: "arrow.triangle.2.circlepath")
+        }
+        Button { SodaShare.present(.song(song)) } label: {
+            Label("分享歌曲", systemImage: "square.and.arrow.up")
+        }
+        Button { rowSheet = .comments } label: { Label("评论", systemImage: "text.bubble") }
+        if song.localFile == nil {
+            Button {
+                Task {
+                    do { library.addDownload(try await player.download(song)); message = "已下载" }
+                    catch { message = "下载失败：\(error.localizedDescription)" }
+                }
+            } label: { Label("下载", systemImage: "arrow.down.circle") }
+        }
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             if let index {
@@ -560,11 +703,11 @@ struct SongRow: View {
                 SodaArtwork(cover: song.cover, size: SodaLayout.trackArtwork,
                             isPlaying: player.current?.id == song.id && player.isPlaying)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(song.name).font(.body.weight(.medium)).tracking(-0.2).lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(player.current?.id == song.id ? sodaAccentText : .primary)
-                Text(song.artist).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitleOverride ?? song.artist).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
                 if let fraction = player.downloadProgress[song.id] {
                     HStack(spacing: 6) {
                         if fraction >= 0 {
@@ -581,16 +724,45 @@ struct SongRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
-            if player.current?.id == song.id, index == nil {
-                Image(systemName: "waveform").font(.caption.weight(.semibold)).foregroundStyle(sodaColor)
+            if ellipsisMenu {
+                if player.current?.id == song.id {
+                    Image(systemName: "waveform").font(.caption.weight(.semibold)).foregroundStyle(sodaColor)
+                }
+                Menu {
+                    rowMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(song.name) 的更多操作")
             } else {
-                Text(song.durationText).font(.caption2.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
-            SodaIconButton(icon: library.isLiked(song) ? "heart.fill" : "heart",
-                           label: library.isLiked(song) ? "取消喜欢 \(song.name)" : "喜欢 \(song.name)",
-                           isActive: library.isLiked(song)) {
-                library.toggleLike(song)
+                if player.current?.id == song.id, index == nil {
+                    Image(systemName: "waveform").font(.caption.weight(.semibold)).foregroundStyle(sodaColor)
+                } else {
+                    Text(song.durationText).font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                SodaIconButton(icon: library.isLiked(song) ? "heart.fill" : "heart",
+                               label: library.isLiked(song) ? "取消喜欢 \(song.name)" : "喜欢 \(song.name)",
+                               isActive: library.isLiked(song)) {
+                    library.toggleLike(song)
+                }
+                // Visible entry to the same actions as the
+                // long-press menu (share song included):
+                // long press alone is undiscoverable.
+                Menu {
+                    rowMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 36, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("\(song.name) 的更多操作")
             }
         }
         .frame(minHeight: SodaLayout.rowHeight)
@@ -601,10 +773,15 @@ struct SongRow: View {
                     .fill(LinearGradient(colors: [sodaColor.opacity(0.11), sodaColor.opacity(0.04)],
                                          startPoint: .leading, endPoint: .trailing))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(sodaColor.opacity(0.18), lineWidth: 0.5))
+                        .strokeBorder(sodaColor.opacity(0.18),
+                                      lineWidth: SodaElevation.hairline))
             }
         }
         .contentShape(Rectangle())
+        // No drag-based press feedback on rows: a zero-distance
+        // DragGesture on every row fights the scroll view for
+        // the touch, so lists stutter and can refuse to move.
+        // The tap alone leaves scrolling to the system.
         .onTapGesture { playRow() }
         // A tap gesture alone is invisible to VoiceOver: give
         // the row button semantics and an explicit action. The
@@ -617,44 +794,7 @@ struct SongRow: View {
         .accessibilityHint("点按播放")
         .accessibilityAction { playRow() }
         .contextMenu {
-            Button { player.playNext(song); message = "已设为下一首播放" } label: {
-                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
-            }
-            Button { library.toggleLike(song) } label: { Label(library.isLiked(song) ? "取消喜欢" : "我喜欢", systemImage: "heart") }
-            ForEach(library.playlists) { playlist in
-                Button { library.addToPlaylist(playlist.id, song: song) } label: {
-                    Label("加入「\(playlist.name)」", systemImage: "plus")
-                }
-            }
-            Button {
-                Task {
-                    let name = song.artist.components(separatedBy: CharacterSet(charactersIn: "/、&")).first ?? song.artist
-                    if let hit = await SearchService.searchArtists(name.trimmingCharacters(in: .whitespaces)).first {
-                        rowSheet = .artist(hit)
-                    } else { message = "没找到歌手页" }
-                }
-            } label: { Label("看歌手", systemImage: "person") }
-            if !song.album.isEmpty {
-                Button {
-                    Task {
-                        if let hit = await SearchService.searchAlbums(song.album).first {
-                            rowSheet = .album(hit)
-                        } else { message = "没找到专辑页" }
-                    }
-                } label: { Label("看专辑", systemImage: "square.stack") }
-            }
-            Button { player.switchSource(song, in: list) } label: {
-                Label("换条线路播", systemImage: "arrow.triangle.2.circlepath")
-            }
-            Button { rowSheet = .comments } label: { Label("评论", systemImage: "text.bubble") }
-            if song.localFile == nil {
-                Button {
-                    Task {
-                        do { library.addDownload(try await player.download(song)); message = "已下载" }
-                        catch { message = "下载失败：\(error.localizedDescription)" }
-                    }
-                } label: { Label("下载", systemImage: "arrow.down.circle") }
-            }
+            rowMenuItems
         }
         .alert("提示", isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
             Button("好") { message = nil }

@@ -1,7 +1,24 @@
 import SwiftUI
+import UIKit
 
 @main
 struct SodaApp: App {
+    init() {
+        // No top bar anywhere in the app: the navigation
+        // bar is transparent and its inline title hidden on
+        // every page, so only the floating icons (back,
+        // search, menu) show. Page identity lives in the
+        // in-content header; large titles stay.
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithTransparentBackground()
+        appearance.titleTextAttributes = [
+            .foregroundColor: UIColor.clear,
+        ]
+        UINavigationBar.appearance().standardAppearance = appearance
+        UINavigationBar.appearance().scrollEdgeAppearance = appearance
+        UINavigationBar.appearance().compactAppearance = appearance
+    }
+    @UIApplicationDelegateAdaptor(SodaApplicationDelegate.self) private var applicationDelegate
     @StateObject private var library = Library.shared
     @StateObject private var player = Player.shared
     @State private var pendingLineVersion: Int?

@@ -5,7 +5,6 @@ import 'dart:math';
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
-import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:http/http.dart' as http;
@@ -17,6 +16,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:video_player/video_player.dart';
 
 // ---------------------------------------------------------------------------
 // Soda for Android + Windows. Interface follows the iOS build: 12 themes
@@ -29,16 +29,16 @@ part 'lyrics_styles.dart';
 part 'extra_pages.dart';
 part 'ui30.dart';
 part 'themes.dart';
-part 'cover_flow.dart';
 part 'soda30.dart';
 part 'soda30_pages.dart';
 part 'soda60.dart';
+part 'share_link.dart';
 
 /// Default accent (奶油汽水); the active theme's accent is read through
 /// context.sodaAccent everywhere else.
 const sodaRed = Color(0xFFD94B43);
-const sodaVersion = '0.1.0 (build $sodaBuild)';
-const sodaBuild = 153;
+const sodaVersion = '0.1.1 (build $sodaBuild)';
+const sodaBuild = 175;
 
 abstract final class SodaLayout {
   static const inset = 20.0;
@@ -2895,7 +2895,14 @@ class PlayerCtl extends ChangeNotifier {
   String? _prefetchedID;
   String? _prefetchedAddress;
   Quality? _prefetchedQuality;
+  Quality? _prefetchedActualQuality;
   Quality activeQuality = Quality.master;
+
+  /// True while the sounding file is local; its badge says
+  /// 本地文件 instead of borrowing the picked stream tier.
+  bool playingLocal = false;
+  String get actualQualityLabel =>
+      playingLocal ? '本地文件' : activeQuality.label;
 
   /// Where the current queue came from (search / roam / radio /
   /// mood / discovery / library / detail ...). Recorded with
@@ -3156,6 +3163,7 @@ class PlayerCtl extends ChangeNotifier {
         }
       }
       String address;
+      playingLocal = localPath != null;
       if (localPath != null) {
         address = localPath;
       } else if (store.offline) {
@@ -3164,6 +3172,10 @@ class PlayerCtl extends ChangeNotifier {
           _prefetchedAddress != null &&
           _prefetchedQuality == activeQuality) {
         address = _prefetchedAddress!;
+        // Prefetch resolved detailed: badge the actual tier.
+        if (_prefetchedActualQuality != null) {
+          activeQuality = _prefetchedActualQuality!;
+        }
       } else {
         address = await _resolveWithFallback(song, activeQuality, ticket);
       }
@@ -3183,7 +3195,7 @@ class PlayerCtl extends ChangeNotifier {
             : null,
         artUri: (song.cover == null || song.cover!.isEmpty)
             ? null
-            : Uri.tryParse(song.cover!),
+            : Uri.tryParse(sodaCoverUrl(song.cover)!),
       );
       if (crossfade) {
         await _rampVolume(_effectiveVolume, 0, ticket, song);
@@ -3204,6 +3216,7 @@ class PlayerCtl extends ChangeNotifier {
         if (address.startsWith('http') || store.offline) rethrow;
         // Corrupt local file must not brick the song: fall back online.
         if (ticket != _generation || _disposed) return;
+        playingLocal = false;
         address = await _resolveWithFallback(song, activeQuality, ticket);
         if (ticket != _generation || _disposed) return;
         await load(address);
@@ -3403,9 +3416,13 @@ class PlayerCtl extends ChangeNotifier {
     if (_prefetchedID == nextSong.id) return;
     _prefetchedID = nextSong.id;
     _prefetchedAddress = null;
+    _prefetchedActualQuality = null;
     _prefetchedQuality = store.quality;
-    Api.resolve(nextSong, store.quality).then((address) {
-      if (_prefetchedID == nextSong.id) _prefetchedAddress = address;
+    Api.resolveDetailed(nextSong, store.quality).then((stream) {
+      if (_prefetchedID == nextSong.id) {
+        _prefetchedAddress = stream.url;
+        _prefetchedActualQuality = stream.actualQuality;
+      }
     }).catchError((_) {
       if (_prefetchedID == nextSong.id) _prefetchedID = null;
     });
@@ -3922,6 +3939,18 @@ class Glass extends StatelessWidget {
   }
 }
 
+/// Cover CDNs still hand out plain-http artwork URLs.
+/// Android blocks cleartext by default, so those covers
+/// silently never loaded there while https ones did.
+/// Upgrade at display time so stored songs heal too.
+String? sodaCoverUrl(String? url) {
+  if (url == null || url.isEmpty) return url;
+  if (url.startsWith('http://')) {
+    return 'https://${url.substring('http://'.length)}';
+  }
+  return url;
+}
+
 class Cover extends StatelessWidget {
   const Cover({super.key, this.url, this.size = 52, this.radius});
   final String? url;
@@ -3956,12 +3985,21 @@ class Cover extends StatelessWidget {
       height: size,
       decoration: BoxDecoration(
         borderRadius: shape,
+        // Row-size artwork has no shadow: a blurred shadow
+        // per row costs the scroll a compositing pass each.
         boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.14),
-            blurRadius: size > 60 ? 14 : 5,
-            offset: Offset(0, size > 60 ? 8 : 2),
-          ),
+          if (size > 60)
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.12),
+              blurRadius: 8,
+              offset: const Offset(0, 3),
+            ),
+          if (size > 60)
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.16),
+              blurRadius: 22,
+              offset: const Offset(0, 10),
+            ),
         ],
       ),
       child: ClipRRect(
@@ -3974,8 +4012,8 @@ class Cover extends StatelessWidget {
               AnimatedSwitcher(
                 duration: SodaMotion.of(context, SodaMotion.standard),
                 child: Image.network(
-                  url!,
-                  key: ValueKey(url),
+                  sodaCoverUrl(url)!,
+                  key: ValueKey(sodaCoverUrl(url)),
                   fit: BoxFit.cover,
                   cacheWidth: (size * MediaQuery.devicePixelRatioOf(context))
                       .round()
@@ -3983,9 +4021,19 @@ class Cover extends StatelessWidget {
                   errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                 ),
               ),
+            // Hairline edge plus a faint top highlight, so pale
+            // artwork still separates from a pale page.
             DecoratedBox(
               decoration: BoxDecoration(
                 borderRadius: shape,
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.center,
+                  colors: [
+                    Colors.white.withValues(alpha: 0.10),
+                    Colors.white.withValues(alpha: 0),
+                  ],
+                ),
                 border: Border.all(
                   color: Colors.black.withValues(alpha: 0.07),
                   width: 0.5,
@@ -4014,6 +4062,7 @@ class SongRow extends StatelessWidget {
     this.outerInset = 10,
     this.index,
     this.equalizerPlaying = true,
+    this.subtitleOverride,
   });
   final Song song;
   final VoidCallback onTap;
@@ -4037,6 +4086,10 @@ class SongRow extends StatelessWidget {
   /// a paused current song keeps its highlight, bars at rest.
   final bool equalizerPlaying;
 
+  /// Artist ranking rows name the album under the title
+  /// instead of repeating the artist.
+  final String? subtitleOverride;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
@@ -4047,7 +4100,9 @@ class SongRow extends StatelessWidget {
         radius: 14,
         onTap: onTap,
         semanticLabel: '${song.name}，${song.artist}',
-        child: Container(
+        child: AnimatedContainer(
+          duration: SodaMotion.of(context, SodaMotion.fast),
+          curve: SodaMotion.enter,
           constraints: const BoxConstraints(minHeight: SodaLayout.rowHeight),
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: playing
@@ -4098,18 +4153,21 @@ class SongRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 17,
-                        fontWeight: FontWeight.w500,
+                        fontWeight:
+                            playing ? FontWeight.w600 : FontWeight.w500,
                         letterSpacing: -0.2,
+                        height: 1.25,
                         color: playing ? accent : scheme.onSurface,
                       ),
                     ),
-                    const SizedBox(height: 2),
+                    const SizedBox(height: 3),
                     Text(
-                      song.artist,
+                      subtitleOverride ?? song.artist,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 13,
+                        height: 1.3,
                         color: scheme.onSurfaceVariant,
                       ),
                     ),
@@ -4148,6 +4206,23 @@ class SongRow extends StatelessWidget {
                     ),
                   ),
                 ),
+              // Visible share entry on every song row, like
+              // the iOS ellipsis menu.
+              SizedBox(
+                width: 36,
+                height: SodaLayout.touchTarget,
+                child: IconButton(
+                  padding: EdgeInsets.zero,
+                  tooltip: '分享歌曲',
+                  onPressed: () =>
+                      shareSodaPayload(SodaSharePayload.song(song)),
+                  icon: Icon(
+                    CupertinoIcons.share,
+                    size: 19,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
             ],
           ),
         ),
@@ -4166,8 +4241,11 @@ class SectionHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      // Trailing actions sit on the title baseline, not the
+      // top of the two-line block.
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         Expanded(
           child: Column(
@@ -4177,28 +4255,34 @@ class SectionHeader extends StatelessWidget {
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: -0.4,
+                  letterSpacing: -0.5,
+                  height: 1.15,
+                  color: scheme.onSurface,
                 ),
               ),
               if (subtitle != null) ...[
-                const SizedBox(height: 2),
+                const SizedBox(height: 3),
                 Text(
                   subtitle!,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 13,
-                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    height: 1.35,
+                    color: scheme.onSurfaceVariant,
                   ),
                 ),
               ],
             ],
           ),
         ),
-        if (trailing != null) trailing!,
+        if (trailing != null) ...[
+          const SizedBox(width: SodaLayout.md),
+          trailing!,
+        ],
       ],
     );
   }
@@ -4236,7 +4320,7 @@ class QuickAction extends StatelessWidget {
         hoverLift: true,
         accented: emphasized,
         child: Container(
-          constraints: const BoxConstraints(minHeight: 112),
+          constraints: const BoxConstraints(minHeight: 120),
           padding: const EdgeInsets.all(SodaLayout.lg),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -4244,8 +4328,8 @@ class QuickAction extends StatelessWidget {
               Row(
                 children: [
                   Container(
-                    width: 38,
-                    height: 38,
+                    width: 40,
+                    height: 40,
                     decoration: BoxDecoration(
                       borderRadius:
                           BorderRadius.circular(SodaLayout.controlRadius),
@@ -4253,25 +4337,39 @@ class QuickAction extends StatelessWidget {
                       color: emphasized
                           ? null
                           : context.sodaAccentSoft
-                              .withValues(alpha: dark ? 0.22 : 0.75),
+                              .withValues(alpha: dark ? 0.24 : 0.78),
                     ),
                     child: Icon(
                       icon,
-                      size: 18,
-                      color: emphasized ? Colors.white : (context.sodaAccent),
+                      size: 19,
+                      color: emphasized ? Colors.white : context.sodaAccent,
                     ),
                   ),
                   const Spacer(),
                   if (count != null)
-                    Text(
-                      '$count',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: scheme.onSurfaceVariant,
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: scheme.onSurface.withValues(alpha: 0.045),
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                      child: Text(
+                        '$count',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: scheme.onSurfaceVariant,
+                        ),
                       ),
                     ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    CupertinoIcons.arrow_up_right,
+                    size: 13,
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
+                  ),
                 ],
               ),
               const SizedBox(height: SodaLayout.md),
@@ -4279,18 +4377,21 @@ class QuickAction extends StatelessWidget {
                 title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 17,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
+                  color: scheme.onSurface,
                 ),
               ),
-              const SizedBox(height: 2),
+              const SizedBox(height: 4),
               Text(
                 detail,
-                maxLines: 1,
+                maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 12,
+                  height: 1.35,
                   color: scheme.onSurfaceVariant,
                 ),
               ),
@@ -4486,29 +4587,59 @@ class SodaEmptyState extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
     return Padding(
-      padding: const EdgeInsets.all(SodaLayout.xxl),
+      padding: const EdgeInsets.symmetric(
+          horizontal: SodaLayout.xxl, vertical: SodaLayout.xxxl),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 24, color: context.sodaAccent),
-          const SizedBox(height: SodaLayout.md),
+          // The icon sits on a soft accent disc so an empty
+          // section reads as a designed state, not a gap.
+          Container(
+            width: 56,
+            height: 56,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  context.sodaAccent.withValues(alpha: dark ? 0.30 : 0.18),
+                  context.sodaAccent.withValues(alpha: dark ? 0.16 : 0.08),
+                ],
+              ),
+              border: Border.all(
+                color: context.sodaAccent.withValues(alpha: 0.22),
+                width: 0.5,
+              ),
+            ),
+            child: Icon(icon, size: 24, color: context.sodaAccent),
+          ),
+          const SizedBox(height: SodaLayout.lg),
           Text(
             title,
             textAlign: TextAlign.center,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 17,
               fontWeight: FontWeight.w600,
+              letterSpacing: -0.2,
+              color: scheme.onSurface,
             ),
           ),
           if (message != null) ...[
-            const SizedBox(height: SodaLayout.md),
-            Text(
-              message!,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 15,
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
+            const SizedBox(height: SodaLayout.sm),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Text(
+                message!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.45,
+                  color: scheme.onSurfaceVariant,
+                ),
               ),
             ),
           ],
@@ -4630,6 +4761,9 @@ void toast(BuildContext context, String message) {
 
 // --------------------------------- app -------------------------------------
 
+/// Native scroll feel everywhere: iOS-style bounce instead of
+/// the Android glow, no overscroll indicator, and a scrollbar
+/// only where a mouse expects one (Windows desktop).
 class SodaScrollBehavior extends MaterialScrollBehavior {
   const SodaScrollBehavior();
   @override
@@ -4639,6 +4773,23 @@ class SodaScrollBehavior extends MaterialScrollBehavior {
         PointerDeviceKind.trackpad,
         PointerDeviceKind.stylus,
       };
+
+  @override
+  ScrollPhysics getScrollPhysics(BuildContext context) =>
+      const BouncingScrollPhysics(
+          parent: AlwaysScrollableScrollPhysics());
+
+  @override
+  Widget buildOverscrollIndicator(
+          BuildContext context, Widget child, ScrollableDetails details) =>
+      child;
+
+  @override
+  Widget buildScrollbar(
+      BuildContext context, Widget child, ScrollableDetails details) {
+    if (!Platform.isWindows) return child;
+    return super.buildScrollbar(context, child, details);
+  }
 }
 
 class SodaApp extends StatefulWidget {
@@ -4650,6 +4801,8 @@ class SodaApp extends StatefulWidget {
 class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
   final store = Store();
   late final player = PlayerCtl(store);
+  final _navigatorKey = GlobalKey<NavigatorState>();
+  String? _clipboardChecked;
 
   @override
   void initState() {
@@ -4662,6 +4815,7 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
     store.load().then((_) async {
       await player.restoreState();
       player.applyEq();
+      _checkClipboardShare();
     });
   }
 
@@ -4670,6 +4824,38 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     player.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkClipboardShare();
+    }
+  }
+
+  /// WeChat blocks every share-page domain tried, so
+  /// sharing there rides a copy code: the recipient
+  /// copies the share text, opens Soda, and the code
+  /// is read off the clipboard here, once per code,
+  /// never our own just-shared one.
+  Future<void> _checkClipboardShare() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    final code = sodaShareCodeFromText(text);
+    if (code == null || code == _clipboardChecked) return;
+    _clipboardChecked = code;
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString('soda.shareLastShared') == code) return;
+    if (prefs.getString('soda.shareClipboardHandled') == code) {
+      return;
+    }
+    await prefs.setString('soda.shareClipboardHandled', code);
+    final page = sodaDeepLinkPage('/share/d/$code',
+        store: store, player: player);
+    if (page == null) return;
+    _navigatorKey.currentState?.push(
+      MaterialPageRoute(builder: (_) => page),
+    );
   }
 
   @override
@@ -4694,6 +4880,7 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
               dark ? Brightness.light : Brightness.dark,
         ));
         return MaterialApp(
+          navigatorKey: _navigatorKey,
           title: 'Soda',
           debugShowCheckedModeBanner: false,
           locale: const Locale('zh', 'CN'),
@@ -4702,6 +4889,23 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
           scrollBehavior: const SodaScrollBehavior(),
           theme: _theme(store.themeSpec),
           home: Shell(store: store, player: player),
+          onGenerateInitialRoutes: (initialRoute) {
+            final page = sodaDeepLinkPage(initialRoute,
+                store: store, player: player);
+            return [
+              MaterialPageRoute(
+                builder: (_) =>
+                    page ?? Shell(store: store, player: player),
+              ),
+            ];
+          },
+          onGenerateRoute: (settings) {
+            final page = sodaDeepLinkPage(settings.name ?? '',
+                store: store, player: player);
+            if (page == null) return null;
+            return MaterialPageRoute(
+                builder: (_) => page, settings: settings);
+          },
         );
       },
     );
@@ -4751,15 +4955,39 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
       ),
       focusColor: spec.accent.withValues(alpha: 0.16),
       hoverColor: scheme.onSurface.withValues(alpha: 0.045),
-      highlightColor: spec.accent.withValues(alpha: 0.08),
-      splashColor: spec.accent.withValues(alpha: 0.10),
+      // No Material ripple: taps answer with a quiet highlight
+      // and scale, like a native list, not a web button.
+      highlightColor: scheme.onSurface.withValues(alpha: 0.06),
+      splashColor: Colors.transparent,
+      splashFactory: NoSplash.splashFactory,
+      // Slide-and-parallax push on every platform, with
+      // edge-swipe back where the platform supports it.
       pageTransitionsTheme: const PageTransitionsTheme(
         builders: {
-          TargetPlatform.android: FadeUpwardsPageTransitionsBuilder(),
-          TargetPlatform.windows: FadeUpwardsPageTransitionsBuilder(),
+          TargetPlatform.android: CupertinoPageTransitionsBuilder(),
+          TargetPlatform.windows: CupertinoPageTransitionsBuilder(),
           TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
           TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
         },
+      ),
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: spec.accent,
+        selectionColor: spec.accent.withValues(alpha: 0.28),
+        selectionHandleColor: spec.accent,
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: spec.card,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+        ),
+      ),
+      popupMenuTheme: PopupMenuThemeData(
+        color: spec.card,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
       ),
       appBarTheme: AppBarTheme(
         backgroundColor: spec.background,
@@ -4767,6 +4995,7 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
         surfaceTintColor: Colors.transparent,
       ),
       bottomSheetTheme: BottomSheetThemeData(
+        showDragHandle: true,
         backgroundColor: spec.card,
         surfaceTintColor: Colors.transparent,
         shape: const RoundedRectangleBorder(
@@ -4813,6 +5042,121 @@ class _SodaAppState extends State<SodaApp> with WidgetsBindingObserver {
         color: scheme.onSurface.withValues(alpha: 0.08),
         thickness: 0.5,
         space: 0.5,
+      ),
+      // Material controls that pages still reach for (dialogs,
+      // settings rows, retry buttons, text fields) take the
+      // same radii, hairlines and accent as the Soda widgets,
+      // so no screen falls back to stock Material styling.
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: spec.accent,
+          foregroundColor: scheme.onPrimary,
+          minimumSize: const Size(0, SodaLayout.touchTarget),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+          ),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: scheme.onSurface,
+          minimumSize: const Size(0, SodaLayout.touchTarget),
+          padding: const EdgeInsets.symmetric(horizontal: 18),
+          textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          side: BorderSide(
+            color: scheme.onSurface.withValues(alpha: 0.16),
+            width: 0.5,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+          ),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: spec.accent,
+          minimumSize: const Size(0, SodaLayout.touchTarget),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+          ),
+        ),
+      ),
+      iconButtonTheme: IconButtonThemeData(
+        style: IconButton.styleFrom(
+          foregroundColor: scheme.onSurfaceVariant,
+          hoverColor: scheme.onSurface.withValues(alpha: 0.05),
+          highlightColor: scheme.onSurface.withValues(alpha: 0.07),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: scheme.surface.withValues(alpha: 0.72),
+        hintStyle: TextStyle(color: scheme.onSurfaceVariant),
+        prefixIconColor: scheme.onSurfaceVariant,
+        suffixIconColor: scheme.onSurfaceVariant,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(
+            color: scheme.onSurface.withValues(alpha: 0.08),
+            width: 0.5,
+          ),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(
+            color: scheme.onSurface.withValues(alpha: 0.08),
+            width: 0.5,
+          ),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(color: spec.accent, width: 1.2),
+        ),
+      ),
+      listTileTheme: ListTileThemeData(
+        iconColor: scheme.onSurfaceVariant,
+        textColor: scheme.onSurface,
+        titleTextStyle: TextStyle(
+          fontSize: 16,
+          fontWeight: FontWeight.w500,
+          letterSpacing: -0.2,
+          color: scheme.onSurface,
+        ),
+        subtitleTextStyle: TextStyle(
+          fontSize: 13,
+          height: 1.35,
+          color: scheme.onSurfaceVariant,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: SodaLayout.lg),
+        minTileHeight: 56,
+      ),
+      progressIndicatorTheme: ProgressIndicatorThemeData(
+        color: spec.accent,
+        linearTrackColor: scheme.onSurface.withValues(alpha: 0.12),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: SegmentedButton.styleFrom(
+          foregroundColor: scheme.onSurfaceVariant,
+          selectedForegroundColor: scheme.onPrimary,
+          selectedBackgroundColor: spec.accent,
+          side: BorderSide(
+            color: scheme.onSurface.withValues(alpha: 0.12),
+            width: 0.5,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999),
+          ),
+          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        ),
       ),
     );
   }
@@ -4893,7 +5237,7 @@ class _ShellState extends State<Shell> {
   bool _backupCheckDone = false;
 
   /// Monthly backup reminder: the export entry lives on the
-  /// 我的 tab (index 4 in the Soda 5.0 order), so that is
+  /// 设置 tab (index 4 in the Soda 5.0 order), so that is
   /// where the reminder sends the user.
   Future<void> _remindBackup() async {
     if (_backupCheckDone || !mounted) return;
@@ -4904,7 +5248,7 @@ class _ShellState extends State<Shell> {
       builder: (context) => AlertDialog(
         title: const Text('该备份歌单了'),
         content: const Text(
-            '已经一个月没导出歌单数据了，导出一份存好，换手机也不丢。在我的 → 通用里导出。'),
+            '已经一个月没导出歌单数据了，导出一份存好，换手机也不丢。在设置 → 通用里导出。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -4912,7 +5256,7 @@ class _ShellState extends State<Shell> {
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('去我的导出'),
+            child: const Text('去设置导出'),
           ),
         ],
       ),
@@ -4920,7 +5264,10 @@ class _ShellState extends State<Shell> {
     if (mounted && go == true) _select(4);
   }
 
-  void _select(int i) => setState(() => tab = i);
+  void _select(int i) {
+    if (i != tab) HapticFeedback.selectionClick();
+    setState(() => tab = i);
+  }
 
   @override
   void dispose() {
@@ -4988,7 +5335,7 @@ class _ShellState extends State<Shell> {
                 player.next(),
             const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious):
                 player.previous,
-            // Windows keyboard: queue, library Cover Flow,
+            // Windows keyboard: queue,
             // transport and volume without leaving the keys.
             // Everything is Ctrl-chorded so text fields keep
             // their plain keys and cursor movement.
@@ -5003,13 +5350,6 @@ class _ShellState extends State<Shell> {
                     store: widget.store, player: player);
               }
             },
-            const SingleActivator(LogicalKeyboardKey.keyL, control: true): () =>
-                Navigator.of(context).push(MaterialPageRoute(
-                    fullscreenDialog: true,
-                    builder: (_) => CoverFlowPage(
-                        store: widget.store,
-                        player: player,
-                        initialMode: CoverFlowMode.library))),
             const SingleActivator(LogicalKeyboardKey.space, control: true):
                 player.toggle,
             const SingleActivator(LogicalKeyboardKey.arrowRight, control: true):
@@ -5071,14 +5411,6 @@ class _ShellState extends State<Shell> {
                                 queueCount: player.queue.length,
                                 onToggleQueue: () =>
                                     setState(() => queueOpen = !queueOpen),
-                                onOpenCoverFlow: () => Navigator.of(context)
-                                    .push(MaterialPageRoute(
-                                        fullscreenDialog: true,
-                                        builder: (_) => CoverFlowPage(
-                                            store: widget.store,
-                                            player: player,
-                                            initialMode:
-                                                CoverFlowMode.library))),
                               ),
                             ),
                           ),
@@ -5228,11 +5560,17 @@ class _ShellState extends State<Shell> {
           gradient: selected
               ? LinearGradient(
                   colors: [
-                    context.sodaAccent.withValues(alpha: 0.16),
-                    context.sodaAccent.withValues(alpha: 0.07),
+                    context.sodaAccent.withValues(alpha: 0.18),
+                    context.sodaAccent.withValues(alpha: 0.08),
                   ],
                 )
               : null,
+          border: Border.all(
+            color: selected
+                ? context.sodaAccent.withValues(alpha: 0.22)
+                : Colors.transparent,
+            width: 0.5,
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -5263,7 +5601,7 @@ class _ShellState extends State<Shell> {
 
 /// iOS MiniPlayer bar: 30 artwork radius 9, title 12 semibold,
 /// artist caption2, 44pt controls (prev/next 15 secondary, play
-/// 16 on a pale circle), progress line inset along the bottom.
+/// 16 on a pale circle).
 class MiniPlayer extends StatefulWidget {
   const MiniPlayer({super.key, required this.store, required this.player});
   final Store store;
@@ -5275,6 +5613,10 @@ class MiniPlayer extends StatefulWidget {
 
 class _MiniPlayerState extends State<MiniPlayer> {
   double _dragDx = 0;
+  double _dragDy = 0;
+  double _miniDx = 0;
+  double _miniDy = 0;
+  bool _miniDragging = false;
 
   Store get store => widget.store;
   PlayerCtl get player => widget.player;
@@ -5283,10 +5625,6 @@ class _MiniPlayerState extends State<MiniPlayer> {
   Widget build(BuildContext context) {
     final song = player.current!;
     final scheme = Theme.of(context).colorScheme;
-    final total = player.duration.inMilliseconds;
-    final progress = (total <= 0
-        ? 0.0
-        : (player.position.inMilliseconds / total).clamp(0.0, 1.0));
     void open() => Navigator.of(context).push(
           MaterialPageRoute(
             fullscreenDialog: true,
@@ -5305,7 +5643,13 @@ class _MiniPlayerState extends State<MiniPlayer> {
       );
     }
 
-    return Container(
+    return AnimatedContainer(
+      duration: _miniDragging
+          ? Duration.zero
+          : const Duration(milliseconds: 220),
+      curve: Curves.easeOutCubic,
+      transform: Matrix4.translationValues(
+          _miniDx * 0.35, _miniDy.clamp(-48.0, 8.0).toDouble(), 0),
       decoration: BoxDecoration(
         color: context.sodaPalette.mini.withValues(alpha: 0.88),
         borderRadius: BorderRadius.circular(999),
@@ -5315,26 +5659,64 @@ class _MiniPlayerState extends State<MiniPlayer> {
         child: Stack(
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 6, 9),
+              padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
               child: Row(
                 children: [
                   Expanded(
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      // Swipe the mini player: left for next,
-                      // right for previous; a plain tap still
-                      // opens the player page.
-                      onHorizontalDragStart: (_) => _dragDx = 0,
-                      onHorizontalDragUpdate: (details) =>
-                          _dragDx += details.delta.dx,
+                      // Swipe the mini player: up opens the
+                      // player page, left for next, right for
+                      // previous; a plain tap still opens it.
+                      onVerticalDragStart: (_) => setState(() {
+                        _dragDy = 0;
+                        _miniDragging = true;
+                      }),
+                      onVerticalDragUpdate: (details) => setState(() {
+                        _dragDy += details.delta.dy;
+                        _miniDy = _dragDy;
+                      }),
+                      onVerticalDragEnd: (details) {
+                        if (_dragDy < -28 ||
+                            (details.primaryVelocity ?? 0) < -320) {
+                          open();
+                        }
+                        setState(() {
+                          _dragDy = 0;
+                          _miniDy = 0;
+                          _miniDragging = false;
+                        });
+                      },
+                      onVerticalDragCancel: () => setState(() {
+                        _dragDy = 0;
+                        _miniDy = 0;
+                        _miniDragging = false;
+                      }),
+                      onHorizontalDragStart: (_) => setState(() {
+                        _dragDx = 0;
+                        _miniDragging = true;
+                      }),
+                      onHorizontalDragUpdate: (details) => setState(() {
+                        _dragDx += details.delta.dx;
+                        _miniDx = _dragDx;
+                      }),
                       onHorizontalDragEnd: (_) {
                         if (_dragDx < -48) {
                           player.next();
                         } else if (_dragDx > 48) {
                           player.previous();
                         }
-                        _dragDx = 0;
+                        setState(() {
+                          _dragDx = 0;
+                          _miniDx = 0;
+                          _miniDragging = false;
+                        });
                       },
+                      onHorizontalDragCancel: () => setState(() {
+                        _dragDx = 0;
+                        _miniDx = 0;
+                        _miniDragging = false;
+                      }),
                       child: SodaPressable(
                         radius: 999,
                         onTap: open,
@@ -5342,7 +5724,7 @@ class _MiniPlayerState extends State<MiniPlayer> {
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Cover(url: song.cover, size: 30, radius: 9),
+                            Cover(url: song.cover, size: 34, radius: 10),
                             const SizedBox(width: SodaLayout.sm),
                             if (player.playing) ...[
                               const SodaEqualizer(),
@@ -5358,8 +5740,10 @@ class _MiniPlayerState extends State<MiniPlayer> {
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
-                                      fontSize: 12,
+                                      fontSize: 13,
                                       fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.2,
+                                      height: 1.25,
                                     ),
                                   ),
                                   const SizedBox(height: 2),
@@ -5400,12 +5784,6 @@ class _MiniPlayerState extends State<MiniPlayer> {
                 ],
               ),
             ),
-            Positioned(
-              left: 14,
-              right: 14,
-              bottom: 3,
-              child: SodaProgressLine(progress: progress),
-            ),
           ],
         ),
       ),
@@ -5433,58 +5811,78 @@ class PageHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return FadeSlideIn(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-            SodaLayout.inset, SodaLayout.sm, SodaLayout.inset, 0),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (eyebrow != null) ...[
-                    Text(
-                      eyebrow!.toUpperCase(),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: 1.6,
-                        color: context.sodaAccent,
-                      ),
-                    ),
-                    const SizedBox(height: SodaLayout.xs),
-                  ],
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 34,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -0.8,
-                      height: 1.12,
-                    ),
-                  ),
-                  if (subtitle != null) ...[
-                    const SizedBox(height: SodaLayout.xs),
-                    Text(
-                      subtitle!,
-                      maxLines: 2,
-                      style: TextStyle(
-                        fontSize: 15,
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxWidth < 380;
+        final titleSize = compact ? 30.0 : 36.0;
+        return FadeSlideIn(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              compact ? 18 : SodaLayout.inset,
+              SodaLayout.md,
+              compact ? 18 : SodaLayout.inset,
+              0,
             ),
-            if (trailing != null) trailing!,
-          ],
-        ),
-      ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (eyebrow != null) ...[
+                        Text(
+                          eyebrow!.toUpperCase(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.7,
+                            color: context.sodaAccent,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                      ],
+                      Text(
+                        title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: titleSize,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -1.1,
+                          height: 1.04,
+                        ),
+                      ),
+                      if (subtitle != null) ...[
+                        const SizedBox(height: 8),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          child: Text(
+                            subtitle!,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              height: 1.42,
+                              color: Theme.of(context).colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (trailing != null) ...[
+                  const SizedBox(width: SodaLayout.md),
+                  trailing!,
+                ],
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -5868,19 +6266,7 @@ class _RoamPageState extends State<RoamPage> {
           ),
           const SizedBox(height: SodaLayout.md),
           if (_loading && roamSongs.isEmpty) ...[
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: SodaLayout.xl),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(),
-                    SizedBox(height: SodaLayout.md),
-                    Text('正在整理推荐…'),
-                  ],
-                ),
-              ),
-            ),
+            const SodaLoadingState(label: '正在整理推荐…'),
           ] else if (roamSongs.isEmpty) ...[
             SodaEmptyState(
               title: store.offline
@@ -6590,69 +6976,6 @@ class LibraryPage extends StatelessWidget {
                 ],
               ),
             ),
-            const SizedBox(height: SodaLayout.md),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: SodaLayout.inset),
-              child: SodaPressable(
-                radius: SodaLayout.cardRadius,
-                semanticLabel: '封面流，音乐库',
-                onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                    fullscreenDialog: true,
-                    builder: (_) => CoverFlowPage(
-                        store: store,
-                        player: player,
-                        initialMode: CoverFlowMode.library))),
-                child: SodaSurface(
-                  hoverLift: true,
-                  accented: true,
-                  child: Container(
-                    constraints: const BoxConstraints(minHeight: 72),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: SodaLayout.lg, vertical: SodaLayout.md),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(13),
-                            gradient: context.sodaAccentGradient,
-                          ),
-                          child: const Icon(
-                            CupertinoIcons.square_stack_3d_up_fill,
-                            size: 21,
-                            color: Colors.white,
-                          ),
-                        ),
-                        const SizedBox(width: SodaLayout.md),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              const Text(
-                                '封面流 · 音乐库',
-                                style: TextStyle(
-                                    fontSize: 17, fontWeight: FontWeight.w600),
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                '关注歌手、收藏专辑、收藏歌单和最近，翻着封面挑',
-                                style: TextStyle(
-                                    fontSize: 12,
-                                    color: scheme.onSurfaceVariant),
-                              ),
-                            ],
-                          ),
-                        ),
-                        Icon(CupertinoIcons.chevron_right,
-                            size: 14, color: scheme.onSurfaceVariant),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
             if (store.favoriteArtists.isNotEmpty ||
                 store.favoriteAlbums.isNotEmpty ||
                 store.favoritePlaylists.isNotEmpty) ...[
@@ -7185,8 +7508,8 @@ class _SettingsPageState extends State<SettingsPage> {
           padding: const EdgeInsets.only(top: SodaLayout.sm),
           children: [
             const PageHeader(
-              eyebrow: 'Soda · Mine',
-              title: '我的',
+              eyebrow: 'Soda · Settings',
+              title: '设置',
               subtitle: '设置、音质、播放、外观和数据都在这里。',
             ),
             const SizedBox(height: SodaLayout.lg),
@@ -7535,7 +7858,7 @@ class _SettingsPageState extends State<SettingsPage> {
               _group(context, '关于', CupertinoIcons.info_circle_fill, [
                 ListTile(
                   title: const Text('Soda'),
-                  trailing: valueText('0.1.0 (build $sodaBuild)'),
+                  trailing: valueText('0.1.1 (build $sodaBuild)'),
                 ),
                 ListTile(
                   title: const Text('发行人'),
@@ -7807,17 +8130,6 @@ void sodaShowQueueSheet(
                   ),
                   const SizedBox(width: SodaLayout.sm),
                 ],
-                SodaChip(
-                  title: 'Cover Flow',
-                  icon: CupertinoIcons.square_stack_3d_up,
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.of(context).push(MaterialPageRoute(
-                        fullscreenDialog: true,
-                        builder: (_) =>
-                            CoverFlowPage(store: store, player: player)));
-                  },
-                ),
               ],
             ),
           ),
@@ -7869,16 +8181,11 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> {
   bool showLyrics = false;
+  double _playerDragDy = 0;
+  double _playerDragDx = 0;
+  bool _playerDragging = false;
   bool scrubHover = false;
   double? scrubValue;
-  final lyricScroll = ScrollController();
-  int lastLyricIndex = -1;
-
-  @override
-  void dispose() {
-    lyricScroll.dispose();
-    super.dispose();
-  }
 
   String _fmt(Duration d) {
     final s = d.inSeconds;
@@ -7908,27 +8215,60 @@ class _PlayerPageState extends State<PlayerPage> {
         final player = widget.player;
         final song = player.current;
         if (song == null) {
-          return const Scaffold(body: Center(child: Text('还没有播放歌曲')));
-        }
-        if (showLyrics && player.lyricIndex != lastLyricIndex) {
-          lastLyricIndex = player.lyricIndex;
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!lyricScroll.hasClients || lastLyricIndex < 0) return;
-            final target = (lastLyricIndex * 64.0 - 180).clamp(
-              0.0,
-              lyricScroll.position.maxScrollExtent,
-            );
-            lyricScroll.animateTo(
-              target,
-              duration: const Duration(milliseconds: 450),
-              curve: Curves.easeOut,
-            );
-          });
+          return Scaffold(
+            body: SodaBackground(
+              child: SafeArea(
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(SodaLayout.xl),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 88,
+                          height: 88,
+                          decoration: BoxDecoration(
+                            color: context.sodaAccentSoft,
+                            borderRadius: BorderRadius.circular(28),
+                          ),
+                          child: Icon(
+                            CupertinoIcons.music_note_list,
+                            size: 38,
+                            color: context.sodaAccent,
+                          ),
+                        ),
+                        const SizedBox(height: SodaLayout.xl),
+                        Text(
+                          '暂时没有正在播放的歌曲',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.titleLarge,
+                        ),
+                        const SizedBox(height: SodaLayout.sm),
+                        Text(
+                          '从搜索、漫游或资料库选择一首歌，Soda 就会在这里继续播放。',
+                          textAlign: TextAlign.center,
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                color: Theme.of(context).colorScheme.onSurfaceVariant,
+                              ),
+                        ),
+                        const SizedBox(height: SodaLayout.xl),
+                        FilledButton.icon(
+                          onPressed: () => Navigator.of(context).maybePop(),
+                          icon: const Icon(CupertinoIcons.chevron_left),
+                          label: const Text('返回 Soda'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
         }
         return CallbackShortcuts(
           // Windows keyboard for the player: space toggles,
-          // arrows seek / set volume, L lyrics, Q queue,
-          // F Cover Flow. Focused sliders and buttons keep
+          // arrows seek / set volume, L lyrics, Q queue.
+          // Focused sliders and buttons keep
           // their own closer shortcuts first.
           bindings: {
             const SingleActivator(LogicalKeyboardKey.escape): () {
@@ -7951,11 +8291,6 @@ class _PlayerPageState extends State<PlayerPage> {
                 setState(() => showLyrics = !showLyrics),
             const SingleActivator(LogicalKeyboardKey.keyQ): () =>
                 _queue(context),
-            const SingleActivator(LogicalKeyboardKey.keyF): () =>
-                Navigator.of(context).push(MaterialPageRoute(
-                    fullscreenDialog: true,
-                    builder: (_) =>
-                        CoverFlowPage(store: widget.store, player: player))),
             const SingleActivator(LogicalKeyboardKey.mediaPlayPause):
                 player.toggle,
             const SingleActivator(LogicalKeyboardKey.mediaTrackNext): () =>
@@ -8031,12 +8366,99 @@ class _PlayerPageState extends State<PlayerPage> {
         (constraints.maxHeight * 0.038).clamp(10.0, 34.0).toDouble();
     final bottomPadding =
         (constraints.maxHeight * 0.02).clamp(8.0, 20.0).toDouble();
-    return Center(
+    final dragProgress = max(
+      showLyrics
+          ? 0.0
+          : (_playerDragDy / constraints.maxHeight)
+              .clamp(0.0, 1.0)
+              .toDouble(),
+      (_playerDragDx / constraints.maxWidth)
+          .clamp(0.0, 1.0)
+          .toDouble(),
+    );
+    return AnimatedContainer(
+      duration: _playerDragging
+          ? Duration.zero
+          : const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+      transform: Matrix4.translationValues(
+          _playerDragDx, showLyrics ? 0 : _playerDragDy, 0)
+        ..scaleByDouble(1 - 0.06 * dragProgress,
+            1 - 0.06 * dragProgress, 1, 1),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(28 * dragProgress),
+        child: Center(
       child: SizedBox(
         width: width,
         child: Padding(
           padding: EdgeInsets.only(top: topPadding, bottom: bottomPadding),
-          child: Column(
+          // Swipe down anywhere on the artwork page closes
+          // the player, like Apple Music. With lyrics open
+          // the list keeps the vertical drag for scrolling,
+          // and the top bar flick still closes.
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onVerticalDragStart: showLyrics
+                ? null
+                : (_) => setState(() {
+                      _playerDragDy = 0;
+                      _playerDragging = true;
+                    }),
+            onVerticalDragUpdate: showLyrics
+                ? null
+                : (details) => setState(() {
+                      _playerDragDy =
+                          (_playerDragDy + details.delta.dy)
+                              .clamp(0.0, double.infinity)
+                              .toDouble();
+                    }),
+            onVerticalDragEnd: showLyrics
+                ? null
+                : (details) {
+                    if (_playerDragDy > 110 ||
+                        (details.primaryVelocity ?? 0) > 700) {
+                      Navigator.pop(context);
+                    }
+                    setState(() {
+                      _playerDragDy = 0;
+                      _playerDragging = false;
+                    });
+                  },
+            onVerticalDragCancel: showLyrics
+                ? null
+                : () => setState(() {
+                      _playerDragDy = 0;
+                      _playerDragging = false;
+                    }),
+            // Right swipe closes from every style and
+            // with lyrics open too, following the finger
+            // like the downward drag; the lyric list
+            // keeps vertical scrolling for itself.
+            onHorizontalDragStart: (_) => setState(() {
+              _playerDragDx = 0;
+              _playerDragging = true;
+            }),
+            onHorizontalDragUpdate: (details) => setState(() {
+              _playerDragDx =
+                  (_playerDragDx + details.delta.dx)
+                      .clamp(0.0, double.infinity)
+                      .toDouble();
+            }),
+            onHorizontalDragEnd: (details) {
+              if (_playerDragDx > 80 ||
+                  (details.primaryVelocity ?? 0) > 700) {
+                Navigator.pop(context);
+              }
+              setState(() {
+                _playerDragDx = 0;
+                _playerDragging = false;
+              });
+            },
+            onHorizontalDragCancel: () => setState(() {
+              _playerDragDx = 0;
+              _playerDragging = false;
+            }),
+            child: Column(
             children: [
               GestureDetector(
                 behavior: HitTestBehavior.opaque,
@@ -8056,7 +8478,7 @@ class _PlayerPageState extends State<PlayerPage> {
                     ),
                     const Spacer(),
                     Container(
-                      width: 40,
+                      width: 36,
                       height: 5,
                       decoration: BoxDecoration(
                         borderRadius: BorderRadius.circular(999),
@@ -8088,7 +8510,10 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                   child: showLyrics
                       ? Center(
-                          key: const ValueKey('lyrics'),
+                          // Keyed by style so switching player
+                          // style cross-fades the lyric layout
+                          // instead of snapping it.
+                          key: ValueKey('lyrics-${widget.store.style.name}'),
                           child: SizedBox(
                             width: controlsWidth,
                             child: ClipRect(
@@ -8137,8 +8562,11 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
               ),
             ],
+            ),
           ),
         ),
+      ),
+      ),
       ),
     );
   }
@@ -8190,10 +8618,29 @@ class _PlayerPageState extends State<PlayerPage> {
                   children: [
                     _titleRow(context, song),
                     Expanded(
-                      child: showLyrics
-                          ? LyricsView(
-                              store: widget.store, player: widget.player)
-                          : const SizedBox.expand(),
+                      child: AnimatedSwitcher(
+                        duration: SodaMotion.of(context, SodaMotion.standard),
+                        switchInCurve: SodaMotion.enter,
+                        switchOutCurve: SodaMotion.exit,
+                        transitionBuilder: (child, animation) =>
+                            FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position: Tween<Offset>(
+                              begin: const Offset(0, 0.02),
+                              end: Offset.zero,
+                            ).animate(animation),
+                            child: child,
+                          ),
+                        ),
+                        child: showLyrics
+                            ? LyricsView(
+                                key: ValueKey(
+                                    'lyrics-${widget.store.style.name}'),
+                                store: widget.store, player: widget.player)
+                            : const SizedBox.expand(
+                                key: ValueKey('no-lyrics')),
+                      ),
                     ),
                     _scrubber(context),
                     const SizedBox(height: 24),
@@ -8572,15 +9019,6 @@ class _PlayerPageState extends State<PlayerPage> {
             },
           ),
           const SizedBox(width: SodaLayout.xs),
-          utility(
-            CupertinoIcons.square_stack_3d_up,
-            'Cover Flow',
-            () => Navigator.of(context).push(MaterialPageRoute(
-                fullscreenDialog: true,
-                builder: (_) =>
-                    CoverFlowPage(store: widget.store, player: player))),
-          ),
-          const SizedBox(width: SodaLayout.xs),
           PopupMenuButton<PlayerStyle>(
             tooltip: '播放器样式',
             padding: EdgeInsets.zero,
@@ -8683,7 +9121,7 @@ class _PlayerPageState extends State<PlayerPage> {
             const Icon(CupertinoIcons.waveform, size: 11),
             const SizedBox(width: 5),
             Text(
-              widget.player.activeQuality.label,
+              widget.player.actualQualityLabel,
               style: const TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.w600,
@@ -8814,7 +9252,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 title: const Text('分享歌曲'),
                 onTap: () {
                   Navigator.pop(context);
-                  Share.share('${song.name} - ${song.artist}');
+                  shareSodaPayload(SodaSharePayload.song(song));
                 }),
             ListTile(
                 leading: const Icon(CupertinoIcons.doc_on_clipboard),

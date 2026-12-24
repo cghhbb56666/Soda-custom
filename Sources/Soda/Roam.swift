@@ -107,7 +107,9 @@ enum RoamService {
         await withTaskGroup(of: [(Song, String, Double)].self) { group in
             for seed in seedList where seed.song.platform == .netease {
                 group.addTask {
+                    guard !Task.isCancelled else { return [] }
                     let songs = await similarSongs(seed.song.handle, offset: (batch % 3) * 20)
+                    guard !Task.isCancelled else { return [] }
                     return songs.enumerated().map { index, song in
                         (song, "因为你常听《\(seed.song.name)》",
                          seed.weight / Double(index + 2))
@@ -122,7 +124,9 @@ enum RoamService {
                 let weight = artistWeight[artist] ?? 1
                 for pageIndex in 0..<1 {
                 group.addTask {
+                    guard !Task.isCancelled else { return [] }
                     let page = await SearchService.searchPage(artist, page: (batch + pageIndex) % 4)
+                    guard !Task.isCancelled else { return [] }
                     return page.songs.enumerated().compactMap { index, song in
                         guard normalize(song.artist).contains(normalize(artist)) else { return nil }
                         return (song, "你常听 \(artist)", weight / Double(index + 3 + pageIndex * 10))
@@ -130,7 +134,13 @@ enum RoamService {
                 }
                 }
             }
-            for await lane in group { lanes.append(lane) }
+            for await lane in group {
+                guard !Task.isCancelled else {
+                    group.cancelAll()
+                    break
+                }
+                lanes.append(lane)
+            }
         }
 
         // Aggregate by song across lanes: a song several seeds point
@@ -202,6 +212,8 @@ struct RoamView: View {
     @State private var loaded = false
     @State private var failed = false
     @State private var batch = 0
+    @State private var loadTask: Task<Void, Never>?
+    @State private var loadGeneration = 0
 
     private var hasHistory: Bool {
         !library.stats.isEmpty || !library.liked.isEmpty || !library.recent.isEmpty
@@ -241,10 +253,23 @@ struct RoamView: View {
                     .disabled(loading || !hasHistory)
                 }
             }
-            .refreshable { batch += 1; await loadAndWait() }
+            .refreshable {
+                batch += 1
+                loadGeneration += 1
+                let generation = loadGeneration
+                loadTask?.cancel()
+                loading = false
+                await loadAndWait(generation: generation)
+            }
         }
         .onAppear {
             if !loaded || (items.isEmpty && hasHistory && !loading) { load() }
+        }
+        .onDisappear {
+            loadGeneration += 1
+            loadTask?.cancel()
+            loadTask = nil
+            loading = false
         }
     }
 
@@ -269,7 +294,7 @@ struct RoamView: View {
             .overlay(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SodaPressButtonStyle())
         .accessibilityHint("打开搜索")
     }
 
@@ -317,7 +342,7 @@ struct RoamView: View {
                             }
                             .frame(width: 118, alignment: .leading)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SodaPressButtonStyle())
                     }
                 }
                 .padding(.vertical, 2)
@@ -367,14 +392,28 @@ struct RoamView: View {
         }
     }
 
-    private func load() { Task { await loadAndWait() } }
+    private func load() {
+        guard !loading else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        loadTask?.cancel()
+        loadTask = Task { await loadAndWait(generation: generation) }
+    }
 
-    private func loadAndWait() async {
+    private func loadAndWait(generation: Int? = nil) async {
         guard hasHistory, !loading else { return }
         loading = true
+        defer {
+            if generation == nil || generation == loadGeneration {
+                loading = false
+                loadTask = nil
+            }
+        }
         let result = await RoamService.recommend(
             stats: library.stats, liked: library.liked,
             recent: library.recent, downloads: library.downloads, batch: batch)
+        guard !Task.isCancelled,
+              generation == nil || generation == loadGeneration else { return }
         if !result.items.isEmpty {
             let queued = Set(player.queue.map(\.id))
             items = await MainActor.run {
@@ -388,6 +427,5 @@ struct RoamView: View {
             failed = true
         }
         loaded = true
-        loading = false
     }
 }

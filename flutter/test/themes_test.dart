@@ -186,7 +186,8 @@ void main() {
     await tester.pumpWidget(MaterialApp(
       home: CustomThemePage(store: store),
     ));
-    expect(find.text('自定义主题'), findsOneWidget);
+    // No top bar title anywhere: only the back icon.
+    expect(find.text('自定义主题'), findsNothing);
     expect(find.text('强调色'), findsOneWidget);
     expect(find.text('背景色'), findsOneWidget);
 

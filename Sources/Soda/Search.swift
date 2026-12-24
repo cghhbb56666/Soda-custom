@@ -1393,3 +1393,206 @@ extension SearchService {
             .joined()
     }
 }
+
+/// Artist hero artwork from the Apple Music catalog: the
+/// tall editorial portrait, plus the motion-art HLS loop
+/// when the artist has one. The catalog read uses the web
+/// player's anonymous token, fetched fresh and cached
+/// until it expires; any failure returns nil and the page
+/// keeps the cover it already had. Only an exact name
+/// match counts — a wrong artist's face is worse than a
+/// plain cover.
+struct ArtistHeroArtwork: Equatable {
+    var imageURL: String?
+    var videoURL: String?
+    /// Genre line for the artist info sheet, when the
+    /// catalog carries one.
+    var genre: String? = nil
+    /// Editorial biography for the info sheet, plain text.
+    var bio: String? = nil
+}
+
+enum AppleArtistArtwork {
+    private static let lock = NSLock()
+    private static var cachedToken: (value: String, expires: Date)?
+    private static var cache: [String: ArtistHeroArtwork?] = [:]
+
+    static func fetch(artistName: String) async -> ArtistHeroArtwork? {
+        let name = artistName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return nil }
+        lock.lock()
+        if let hit = cache[name] { lock.unlock(); return hit }
+        lock.unlock()
+        let result = await lookup(name: name)
+        lock.lock(); cache[name] = result; lock.unlock()
+        return result
+    }
+
+    private static func lookup(name: String) async -> ArtistHeroArtwork? {
+        guard let token = await token() else { return nil }
+        var components = URLComponents(
+            string: "https://amp-api.music.apple.com/v1/catalog/cn/search")!
+        components.queryItems = [
+            URLQueryItem(name: "term", value: name),
+            URLQueryItem(name: "types", value: "artists"),
+            URLQueryItem(name: "limit", value: "5"),
+            URLQueryItem(name: "extend",
+                         value: "editorialVideo,editorialArtwork"),
+        ]
+        guard let url = components.url,
+              let json = try? await Net.json(url, headers: [
+                  "Authorization": "Bearer \(token)",
+                  "Origin": "https://music.apple.com",
+                  "Referer": "https://music.apple.com/",
+              ], timeout: 6) else { return nil }
+        let artists = Net.list(
+            Net.dict(Net.dict(json["results"])["artists"])["data"])
+        for raw in artists {
+            let attributes = Net.dict(Net.dict(raw)["attributes"])
+            guard normalized(Net.str(attributes["name"]))
+                    == normalized(name) else { continue }
+            return parse(attributes: attributes)
+        }
+        return nil
+    }
+
+    /// Pure parse of one artist's attributes, apart from
+    /// the network so it is testable.
+    static func parse(attributes: [String: Any]) -> ArtistHeroArtwork? {
+        let video = Net.dict(attributes["editorialVideo"])
+        var videoURL: String?
+        for key in ["motionArtistSquare1x1",
+                    "motionArtistFullscreen16x9",
+                    "motionArtistWide16x9"] {
+            let candidate = Net.str(Net.dict(video[key])["video"])
+            if candidate.hasPrefix("https://") {
+                videoURL = candidate
+                break
+            }
+        }
+        let editorial = Net.dict(attributes["editorialArtwork"])
+        var imageURL: String?
+        for key in ["centeredFullscreenBackground", "bannerUber"] {
+            if let url = artworkURL(Net.dict(editorial[key])) {
+                imageURL = url
+                break
+            }
+        }
+        if imageURL == nil {
+            imageURL = artworkURL(Net.dict(attributes["artwork"]))
+        }
+        if imageURL == nil, videoURL != nil {
+            // Motion without a still: its preview frame.
+            for key in ["motionArtistSquare1x1",
+                        "motionArtistFullscreen16x9"] {
+                if let url = artworkURL(
+                    Net.dict(Net.dict(video[key])["previewFrame"])) {
+                    imageURL = url
+                    break
+                }
+            }
+        }
+        let genres = (attributes["genreNames"] as? [Any] ?? [])
+            .map { Net.str($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        let notes = Net.dict(attributes["editorialNotes"])
+        var bio = Net.str(notes["standard"])
+        if bio.isEmpty { bio = Net.str(notes["short"]) }
+        bio = cleanBio(bio)
+        guard imageURL != nil || videoURL != nil
+                || !genres.isEmpty || !bio.isEmpty else { return nil }
+        return ArtistHeroArtwork(
+            imageURL: imageURL, videoURL: videoURL,
+            genre: genres.isEmpty ? nil
+                : genres.joined(separator: " / "),
+            bio: bio.isEmpty ? nil : bio)
+    }
+
+    /// Editorial notes arrive with light HTML; the info
+    /// sheet shows plain paragraphs.
+    static func cleanBio(_ text: String) -> String {
+        var out = text
+        for tag in ["<br />", "<br/>", "<br>", "</p>"] {
+            out = out.replacingOccurrences(of: tag, with: "\n\n")
+        }
+        out = out.replacingOccurrences(
+            of: "<[^>]+>", with: "", options: .regularExpression)
+        let lines = out.components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        var paragraphs: [String] = []
+        for line in lines where !line.isEmpty {
+            paragraphs.append(line)
+        }
+        return paragraphs.joined(separator: "\n\n")
+    }
+
+    private static func artworkURL(_ artwork: [String: Any]) -> String? {
+        let template = Net.str(artwork["url"])
+        guard template.hasPrefix("https://") else { return nil }
+        return template
+            .replacingOccurrences(of: "{w}", with: "1200")
+            .replacingOccurrences(of: "{h}", with: "1200")
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+    }
+
+    /// The web player's anonymous catalog token, read from
+    /// its JavaScript bundle and cached until expiry.
+    private static func token() async -> String? {
+        lock.lock()
+        if let cachedToken, cachedToken.expires > Date() {
+            lock.unlock()
+            return cachedToken.value
+        }
+        lock.unlock()
+        guard let page = try? await Net.text(
+            URL(string: "https://music.apple.com/cn/browse")!,
+            timeout: 8) else { return nil }
+        for script in matches(#"src="([^"]+\.js)""#, in: page) {
+            let scriptURL = script.hasPrefix("http")
+                ? script : "https://music.apple.com" + script
+            guard let url = URL(string: scriptURL),
+                  let js = try? await Net.text(url, timeout: 10),
+                  let found = matches(
+                      #"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
+                      in: js).first else { continue }
+            lock.lock()
+            cachedToken = (found, expiry(of: found)
+                           ?? Date().addingTimeInterval(3600))
+            lock.unlock()
+            return found
+        }
+        return nil
+    }
+
+    private static func expiry(of token: String) -> Date? {
+        let parts = token.split(separator: ".")
+        guard parts.count == 3 else { return nil }
+        var payload = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while payload.count % 4 != 0 { payload += "=" }
+        guard let data = Data(base64Encoded: payload),
+              let json = try? JSONSerialization.jsonObject(with: data)
+                as? [String: Any],
+              let exp = json["exp"] as? Double else { return nil }
+        return Date(timeIntervalSince1970: exp - 60)
+    }
+
+    private static func matches(_ pattern: String,
+                                in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: pattern)
+        else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.matches(in: text, range: range).compactMap {
+            let group = $0.numberOfRanges > 1 ? 1 : 0
+            guard let r = Range($0.range(at: group), in: text)
+            else { return nil }
+            return String(text[r])
+        }
+    }
+}

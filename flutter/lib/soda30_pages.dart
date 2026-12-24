@@ -1267,6 +1267,7 @@ class _SmartLibraryPageState extends State<SmartLibraryPage> {
     }
     final target = await showModalBottomSheet<Playlist>(
       context: context,
+      showDragHandle: true,
       builder: (context) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -2110,18 +2111,6 @@ class _SodaNowPageState extends State<SodaNowPage> {
                       icon: CupertinoIcons.dot_radiowaves_left_right,
                       onTap: () =>
                           open(RadioPage(store: store, player: player)),
-                    ),
-                  ),
-                  const SizedBox(width: SodaLayout.md),
-                  Expanded(
-                    child: QuickAction(
-                      title: '封面流',
-                      detail: '关注歌手、收藏专辑、歌单与最近',
-                      icon: CupertinoIcons.square_stack_3d_up_fill,
-                      onTap: () => open(CoverFlowPage(
-                          store: store,
-                          player: player,
-                          initialMode: CoverFlowMode.library)),
                     ),
                   ),
                 ],

@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Soda 分享</title>
+<meta name="description" content="有人通过 Soda 分享给你，装了 Soda 点打开就能听，没装先下载。">
+<meta property="og:title" content="Soda 分享">
+<meta property="og:description" content="打开 Soda 就能听，没装先下载。">
+<meta property="og:image" content="icon.png">
+<link rel="icon" href="icon.png">
+<style>
+:root{color-scheme:light dark;--accent:#e5474d;--cyan:#22b8cf;--bg:#f5f5f7;--card:#fff;--text:#1d1d1f;--muted:rgba(29,29,31,.62)}
+@media (prefers-color-scheme:dark){:root{--bg:#0d0f12;--card:#1a1d21;--text:#f5f5f7;--muted:rgba(245,245,247,.62)}}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",Arial,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+.card{background:var(--card);border-radius:28px;padding:28px 24px;max-width:400px;width:100%;text-align:center;box-shadow:0 18px 50px rgba(0,0,0,.14)}
+.cover{width:220px;height:220px;object-fit:cover;border-radius:20px;margin:0 auto 20px;display:block;background:linear-gradient(135deg,var(--cyan),var(--accent))}
+h1{font-size:26px;margin:0 0 6px;line-height:1.3;word-break:break-word}
+.sub{color:var(--muted);margin:0 0 24px;word-break:break-word}
+.btn{display:block;padding:15px 24px;border-radius:999px;font-size:17px;font-weight:600;background:var(--accent);color:#fff;text-decoration:none;margin-bottom:12px}
+.btn.ghost{background:transparent;color:var(--accent);box-shadow:inset 0 0 0 1.5px var(--accent)}
+.hint{color:var(--muted);font-size:14px;margin:14px 0 0;display:none}
+.brand{margin-top:22px;color:var(--muted);font-size:13px}
+.brand img{width:26px;height:26px;border-radius:7px;vertical-align:-7px;margin-right:6px}
+</style>
+</head>
+<body>
+<main class="card">
+  <img class="cover" id="cover" alt="" src="icon.png">
+  <h1 id="title">Soda 分享</h1>
+  <p class="sub" id="sub">打开 Soda 就能听</p>
+  <a class="btn" id="open" href="#">打开 Soda</a>
+  <a class="btn ghost" id="download" href="https://github.com/lauranthao/Soda/releases/latest">没装 Soda？下载</a>
+  <p class="hint" id="wechat">微信里打不开 App 时，点右上角「···」，选「在浏览器打开」，再点上面的按钮。</p>
+  <p class="brand"><img src="icon.png" alt="">Soda · 不用登录的音乐播放器</p>
+</main>
+<script>
+(function(){
+  var params=new URLSearchParams(location.search);
+  var d=params.get('d')||'';
+  var payload=null;
+  try{
+    var b64=d.replace(/-/g,'+').replace(/_/g,'/');
+    while(b64.length%4)b64+='=';
+    payload=JSON.parse(decodeURIComponent(escape(atob(b64))));
+  }catch(e){}
+  if(payload){
+    if(payload.title)document.getElementById('title').textContent=payload.title;
+    if(payload.sub)document.getElementById('sub').textContent=payload.sub;
+    if(payload.cover){
+      var img=document.getElementById('cover');
+      img.src=payload.cover.replace(/^http:/,'https:');
+      img.onerror=function(){img.src='icon.png';};
+    }
+    document.title=(payload.title||'Soda')+' · Soda 分享';
+  }
+  var appUrl='soda://share/d/'+d;
+  document.getElementById('open').href=appUrl;
+  var ua=navigator.userAgent;
+  var downloadUrl='https://github.com/lauranthao/Soda/releases/latest';
+  // Point the download button at the newest release asset
+  // for this platform, like the home page does.
+  var downloadReady=fetch('https://api.github.com/repos/lauranthao/Soda/releases/latest',{headers:{'Accept':'application/vnd.github+json'}})
+    .then(function(r){return r.json();})
+    .then(function(rel){
+      var assets=rel.assets||[];
+      function pick(re){var a=assets.filter(function(x){return re.test(x.name);})[0];return a&&a.browser_download_url;}
+      var url=/Android/i.test(ua)?pick(/\.apk$/i):/Windows/i.test(ua)?pick(/\.zip$/i):null;
+      if(url){
+        downloadUrl=url;
+        document.getElementById('download').href=url;
+      }
+    }).catch(function(){});
+  if(/MicroMessenger/i.test(ua)){
+    // WeChat cannot launch apps or detect them; the hint
+    // sends the reader to the system browser, where the
+    // detection below runs.
+    document.getElementById('wechat').style.display='block';
+  }else if(d){
+    // Installed: open Soda straight away. Not installed:
+    // the page stays visible, so after a short wait jump
+    // to the download page. If the app opened, the page
+    // is hidden and the jump is cancelled.
+    var opened=false;
+    function markOpened(){opened=true;}
+    document.addEventListener('visibilitychange',function(){
+      if(document.hidden)markOpened();
+    });
+    window.addEventListener('pagehide',markOpened);
+    window.addEventListener('blur',markOpened);
+    setTimeout(function(){
+      if(/Android/i.test(ua)){
+        // Intent with a browser fallback: installed opens
+        // Soda, missing lands on the download page.
+        location.href='intent://share/d/'+d
+          +'#Intent;scheme=soda;package=com.haostudio.soda'
+          +';S.browser_fallback_url='
+          +encodeURIComponent(downloadUrl)+';end';
+      }else{
+        // Hidden iframe: opens the app when installed,
+        // fails silently when not (no invalid-address
+        // alert from a direct location change).
+        var frame=document.createElement('iframe');
+        frame.style.display='none';
+        frame.src=appUrl;
+        document.body.appendChild(frame);
+      }
+    },300);
+    setTimeout(function(){
+      if(opened||document.hidden)return;
+      downloadReady.then(function(){
+        if(!opened&&!document.hidden)location.href=downloadUrl;
+      });
+    },1600);
+  }
+})();
+</script>
+</body>
+</html>

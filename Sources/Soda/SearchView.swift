@@ -31,6 +31,7 @@ struct SearchView: View {
     @State private var debounceTask: Task<Void, Never>?
     @State private var searchTasks: [Task<Void, Never>] = []
     @State private var loadMoreTask: Task<Void, Never>?
+    @State private var hotWordsTask: Task<Void, Never>?
     @State private var history: [String] = UserDefaults.standard.stringArray(forKey: "soda.searchHistory") ?? []
     @State private var hotWords: [String] = []
     @State private var hotLoaded = false
@@ -81,12 +82,15 @@ struct SearchView: View {
                                           systemImage: "magnifyingglass")
                                         .font(.subheadline.weight(.medium))
                                         .lineLimit(1)
-                                        .padding(.horizontal, 12)
+                                        .padding(.horizontal, 14)
                                         .frame(minHeight: SodaLayout.touchTarget)
-                                        .background(Color.primary.opacity(0.05),
+                                        .background(Color.primary.opacity(0.045),
                                                     in: Capsule())
+                                        .overlay(Capsule().strokeBorder(
+                                            Color.primary.opacity(0.06),
+                                            lineWidth: SodaElevation.hairline))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SodaPressButtonStyle())
                             }
                         }
                         .padding(.horizontal, SodaLayout.inset)
@@ -124,10 +128,17 @@ struct SearchView: View {
             }
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: keyword) { _ in
+                // Clearing the field is an explicit reset, not a
+                // query worth debouncing. Invalidate old requests now
+                // so stale results disappear immediately.
+                debounceTask?.cancel()
+                if keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    runSearch()
+                    return
+                }
                 // One cancellable debounce: fast typing cancels
                 // the pending search instead of stacking sleeps
                 // that only the generation check would discard.
-                debounceTask?.cancel()
                 generation += 1
                 let gen = generation
                 debounceTask = Task {
@@ -137,9 +148,20 @@ struct SearchView: View {
                 }
             }
             .onDisappear {
+                // Invalidate every in-flight response before cancelling.
+                // Some URLSession-backed services may still return after
+                // cancellation; the generation guard prevents a stale
+                // page from writing into state when this view is reopened.
+                generation += 1
                 debounceTask?.cancel()
+                debounceTask = nil
                 searchTasks.forEach { $0.cancel() }
+                searchTasks = []
                 loadMoreTask?.cancel()
+                loadMoreTask = nil
+                hotWordsTask?.cancel()
+                hotWordsTask = nil
+                loadingMore = false
             }
         }
     }
@@ -207,7 +229,10 @@ struct SearchView: View {
                                             .font(.caption).foregroundStyle(sodaColor)
                                     }
                                 }
+                                .frame(minHeight: SodaLayout.touchTarget)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(SodaPressButtonStyle())
                         }
                     } header: {
                         SodaSectionHeader(title: "热门搜索", subtitle: "大家最近在听什么").textCase(nil)
@@ -237,6 +262,7 @@ struct SearchView: View {
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .listRowSeparatorTint(Color.primary.opacity(0.07))
             .onAppear { loadHotWords() }
             .refreshable { await refreshHotWords() }
         } else {
@@ -248,7 +274,7 @@ struct SearchView: View {
                     ForEach(artists) { artist in
                         Button { route = .artist(artist) } label: {
                             SodaResultCard(title: artist.name, subtitle: artist.detail, cover: artist.cover, circular: true, badge: "歌手")
-                        }.buttonStyle(.plain).listRowSeparator(.hidden)
+                        }.buttonStyle(SodaPressButtonStyle()).listRowSeparator(.hidden)
                     }
                     Color.clear.frame(height: 90).listRowSeparator(.hidden)
                 case 2:
@@ -256,7 +282,7 @@ struct SearchView: View {
                     ForEach(albums) { album in
                         Button { route = .album(album) } label: {
                             SodaResultCard(title: album.name, subtitle: album.artist + " · " + album.detail, cover: album.cover, badge: "专辑")
-                        }.buttonStyle(.plain).listRowSeparator(.hidden)
+                        }.buttonStyle(SodaPressButtonStyle()).listRowSeparator(.hidden)
                     }
                     Color.clear.frame(height: 90).listRowSeparator(.hidden)
                 case 3:
@@ -264,7 +290,7 @@ struct SearchView: View {
                     ForEach(playlists) { hit in
                         Button { route = .playlist(hit) } label: {
                             SodaResultCard(title: hit.name, subtitle: hit.detail, cover: hit.cover, badge: "歌单")
-                        }.buttonStyle(.plain).listRowSeparator(.hidden)
+                        }.buttonStyle(SodaPressButtonStyle()).listRowSeparator(.hidden)
                     }
                     Color.clear.frame(height: 90).listRowSeparator(.hidden)
                 default:
@@ -308,6 +334,7 @@ struct SearchView: View {
               .listRowBackground(Color.clear)
             }.listStyle(.plain)
             .scrollContentBackground(.hidden)
+            .listRowSeparatorTint(Color.primary.opacity(0.07))
         }
     }
     @ViewBuilder
@@ -323,10 +350,15 @@ struct SearchView: View {
     }
     func loadHotWords(force: Bool = false) {
         guard !isFixture, force || !hotLoaded else { return }
-        Task { await refreshHotWords() }
+        hotWordsTask?.cancel()
+        hotWordsTask = Task {
+            await refreshHotWords()
+            if !Task.isCancelled { hotWordsTask = nil }
+        }
     }
     func refreshHotWords() async {
         let words = await SearchService.hotKeywords()
+        guard !Task.isCancelled else { return }
         if !words.isEmpty { hotWords = words }
         hotLoaded = true
     }
@@ -353,6 +385,11 @@ struct SearchView: View {
         loadMoreTask?.cancel()
         if !searched { tab = 0 }
         loadingMore = false
+        // Invalidate old responses even when the new query is empty.
+        // The partial-results callback can otherwise repopulate a
+        // cleared search field with data from the previous request.
+        generation += 1
+        let gen = generation
         let key = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         searchedKeyword = key
         guard !key.isEmpty else {
@@ -362,8 +399,6 @@ struct SearchView: View {
             hasMore = false; platformPages = [:]
             return
         }
-        generation += 1
-        let gen = generation
         searched = true
         SodaEventStore.shared.record(.searchPerformed, detail: key, source: "search")
         platformPages = [:]; hasMore = false; failedPlatforms = []

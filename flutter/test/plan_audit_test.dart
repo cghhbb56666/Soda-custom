@@ -73,7 +73,7 @@ void main() {
           .pumpWidget(MaterialApp(home: Shell(store: store, player: player)));
       await tester.pumpAndSettle();
       expect(find.text('该备份歌单了'), findsOneWidget);
-      await tester.tap(find.text('去我的导出'));
+      await tester.tap(find.text('去设置导出'));
       await tester.pumpAndSettle();
       // 我的 page header subtitle is on screen, dialog gone.
       expect(find.text('该备份歌单了'), findsNothing);

@@ -23,7 +23,7 @@ enum SodaUpdateChecker {
         URL(string: "https://api.github.com/repos/lauranthao/Soda/releases?per_page=10")!
 
     static var currentVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.1"
     }
     static var currentBuild: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
@@ -160,6 +160,9 @@ struct SettingsView: View {
     @State private var availableUpdate: SodaUpdate?
     @State private var updatingSource = false
     @State private var checkingLines = false
+    @State private var updateTask: Task<Void, Never>?
+    @State private var sourceTask: Task<Void, Never>?
+    @State private var lineTask: Task<Void, Never>?
     @State private var lineResults: [NativeLine: NativeLineProbeResult] = [:]
     @State private var lastSourceUpdate: Date? = NativeSourceProvider.lastConfigurationUpdate
     @State private var sourceConfig: NativeSourceConfig = .current
@@ -277,14 +280,14 @@ struct SettingsView: View {
                         Text("播放器样式").font(.body)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 10)], spacing: 10) {
                             ForEach(PlayerStyle.allCases) { style in
-                                Button { playerStyleRaw = style.rawValue } label: {
+                                Button { withAnimation(.easeInOut(duration: 0.3)) { playerStyleRaw = style.rawValue } } label: {
                                     VStack(spacing: 6) {
                                         PlayerStylePreview(style: style)
                                         Text(style.name).font(.caption.weight(playerStyleRaw == style.rawValue ? .bold : .regular)).lineLimit(1)
                                     }.frame(maxWidth: .infinity).padding(.vertical, 8)
                                     .background(playerStyleRaw == style.rawValue ? SodaThemeTokens.accentSoft.opacity(0.7) : Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous).strokeBorder(playerStyleRaw == style.rawValue ? sodaColor : Color.primary.opacity(0.08), lineWidth: playerStyleRaw == style.rawValue ? 1.5 : 0.5))
-                                }.buttonStyle(.plain).accessibilityLabel("播放器样式 \(style.name)").accessibilityAddTraits(playerStyleRaw == style.rawValue ? [.isSelected] : [])
+                                }.buttonStyle(SodaPressButtonStyle()).accessibilityLabel("播放器样式 \(style.name)").accessibilityAddTraits(playerStyleRaw == style.rawValue ? [.isSelected] : [])
                             }
                         }
                     }
@@ -562,6 +565,17 @@ struct SettingsView: View {
                 .themeCardRow()
             }
             .themeBackground()
+            .onDisappear {
+                updateTask?.cancel()
+                updateTask = nil
+                sourceTask?.cancel()
+                sourceTask = nil
+                lineTask?.cancel()
+                lineTask = nil
+                checkingUpdate = false
+                updatingSource = false
+                checkingLines = false
+            }
             .tint(sodaMuted)
             .animation(SodaMotion.animation(reduceMotion: reduceMotion, kind: .standard), value: expandedSections)
             .sheet(isPresented: $showExportShare) {
@@ -580,7 +594,7 @@ struct SettingsView: View {
                                 .foregroundStyle(.white)
                                 .background(sodaGradient, in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(SodaPressButtonStyle())
                     }
                     SodaButton(title: "关闭", kind: .ghost, expands: false) {
                         showExportShare = false
@@ -591,8 +605,9 @@ struct SettingsView: View {
             }
             .fullScreenCover(isPresented: $showCarMode) {
                 CarModeView().environmentObject(player).environmentObject(Library.shared)
+                    .sodaDragDismiss()
             }
-            .navigationTitle("我的")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
             .background {
                 Color.clear
@@ -613,50 +628,69 @@ struct SettingsView: View {
     }
     private func checkForUpdate() {
         checkingUpdate = true
-        Task {
+        updateTask?.cancel()
+        updateTask = Task {
             do {
                 if let update = try await SodaUpdateChecker.check() {
+                    guard !Task.isCancelled else { return }
                     availableUpdate = update
                 } else {
+                    guard !Task.isCancelled else { return }
                     availableUpdate = nil
                     message = "已是最新版（\(SodaUpdateChecker.currentVersion) build \(SodaUpdateChecker.currentBuild)）。"
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 message = "检查更新失败：\(error.localizedDescription)"
             }
+            guard !Task.isCancelled else { return }
             checkingUpdate = false
+            updateTask = nil
         }
     }
     private func updateSource() {
         updatingSource = true
-        Task {
+        sourceTask?.cancel()
+        sourceTask = Task {
             do {
                 let update = try await NativeSourceProvider.refreshConfiguration()
+                guard !Task.isCancelled else { return }
                 lastSourceUpdate = update.updatedAt
                 sourceConfig = update.config
                 message = "已更新到配置 v\(update.config.version)，线路 \(update.lines.count) 条，匹配容差 \(update.config.matchTier1Seconds)/\(update.config.matchTier2Seconds) 秒"
                 updatingSource = false
+                sourceTask = nil
                 checkLines()
                 return
             } catch {
+                guard !Task.isCancelled else { return }
                 message = "更新失败：\(error.localizedDescription)"
             }
+            guard !Task.isCancelled else { return }
             updatingSource = false
+            sourceTask = nil
         }
     }
     private func checkLines() {
         checkingLines = true
         lineResults = [:]
-        Task {
+        lineTask?.cancel()
+        lineTask = Task {
             await withTaskGroup(of: NativeLineProbeResult.self) { group in
                 for line in NativeLine.allCases {
                     group.addTask { await NativeSourceProvider.probe(line: line) }
                 }
                 for await result in group {
+                    guard !Task.isCancelled else {
+                        group.cancelAll()
+                        return
+                    }
                     lineResults[result.line] = result
                 }
             }
+            guard !Task.isCancelled else { return }
             checkingLines = false
+            lineTask = nil
         }
     }
 }
@@ -764,7 +798,7 @@ struct ThemePreviewCell: View {
             .frame(maxWidth: .infinity)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(SodaPressButtonStyle())
         .accessibilityLabel("主题 \(name)")
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }

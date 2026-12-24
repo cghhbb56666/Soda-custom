@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -78,15 +77,6 @@ void main() {
     expect(soda60SplitAlbums([plain]).$2, isEmpty);
   });
 
-  test('library cover flow has a followed-artists category', () {
-    store.favoriteArtists
-        .add(ArtistItem(id: 'ar1', name: '歌手一', line: Line.one));
-    final items = soda60LibraryItems(store, CoverFlowLibraryCategory.artists);
-    expect(items.single.title, '歌手一');
-    expect(items.single.artist!.id, 'ar1');
-    expect(CoverFlowLibraryCategory.artists.label, '关注歌手');
-  });
-
   testWidgets('artist detail follows with follow wording and shares',
       (tester) async {
     final artist = ArtistItem(id: 'ar1', name: '歌手一', line: Line.one);
@@ -102,11 +92,11 @@ void main() {
       ),
     ));
     await tester.pump();
-    expect(find.text('关注'), findsOneWidget);
-    expect(find.text('分享'), findsOneWidget);
-    await tester.tap(find.text('关注'));
+    expect(find.byTooltip('关注歌手'), findsOneWidget);
+    expect(find.byTooltip('分享'), findsOneWidget);
+    await tester.tap(find.byTooltip('关注歌手'));
     await tester.pump();
-    expect(find.text('已关注'), findsOneWidget);
+    expect(find.byTooltip('取消关注'), findsOneWidget);
     expect(store.isFavoriteArtist(artist), isTrue);
     await finish(tester);
   });
@@ -301,29 +291,6 @@ void main() {
     await finish(tester);
   });
 
-  testWidgets('cover flow mouse wheel flips and snaps to next cover',
-      (tester) async {
-    tester.view.devicePixelRatio = 1;
-    tester.view.physicalSize = const Size(1000, 800);
-    addTearDown(() {
-      tester.view.resetPhysicalSize();
-      tester.view.resetDevicePixelRatio();
-    });
-    await player.playQueue([song('1'), song('2'), song('3')], 0);
-    await tester.pumpWidget(MaterialApp(
-      home: CoverFlowPage(store: store, player: player),
-    ));
-    await tester.pumpAndSettle();
-    expect(player.current!.handle, '1');
-    await tester.sendEventToBinding(const PointerScrollEvent(
-      position: Offset(500, 400),
-      scrollDelta: Offset(0, 120),
-    ));
-    await tester.pumpAndSettle();
-    expect(player.current!.handle, '2');
-    await finish(tester);
-  });
-
   testWidgets('AutoMix fades between tracks and still lands', (tester) async {
     store.offline = false;
     store.autoMix = true;
@@ -414,7 +381,7 @@ void main() {
     await tester.pump();
     await tester.drag(find.byType(CustomScrollView), const Offset(0, -700));
     await tester.pumpAndSettle();
-    expect(find.text('EP·单曲'), findsOneWidget);
+    expect(find.text('EP 与单曲'), findsOneWidget);
     expect(find.text('小单曲'), findsOneWidget);
     await finish(tester);
   });

@@ -58,7 +58,7 @@ void main() {
     test('five destinations in Soda 5.0 order', () {
       expect(
         sodaNavDestinations.map((d) => d.label).toList(),
-        ['搜索', '漫游', 'Soda', '资料库', '我的'],
+        ['搜索', '漫游', 'Soda', '资料库', '设置'],
       );
     });
 
@@ -192,7 +192,7 @@ void main() {
     expect(tab, 2);
     await tester.tap(find.text('资料库'));
     expect(tab, 3);
-    await tester.tap(find.text('我的'));
+    await tester.tap(find.text('设置'));
     expect(tab, 4);
     expect(find.textContaining('Ctrl 1–5'), findsOneWidget);
     await tester.tap(find.text('播放队列'));
@@ -297,7 +297,7 @@ void main() {
     expect(find.byType(SodaSideNav), findsNothing);
     expect(find.text('漫游'), findsWidgets);
     // Bottom capsule carries all five destinations.
-    for (final label in ['搜索', '漫游', 'Soda', '资料库', '我的']) {
+    for (final label in ['搜索', '漫游', 'Soda', '资料库', '设置']) {
       expect(find.text(label), findsWidgets, reason: label);
     }
     expect(
@@ -333,7 +333,7 @@ void main() {
     // Ctrl+3 is the Soda home tab, Ctrl+4 the library, Ctrl+5 mine.
     await ctrlDigit(LogicalKeyboardKey.digit3);
     expect(shellIndex(), 2);
-    expect(find.text('开始听'), findsWidgets);
+    expect(find.text('快速开始'), findsOneWidget);
     await ctrlDigit(LogicalKeyboardKey.digit4);
     expect(shellIndex(), 3);
     expect(find.text('我喜欢的音乐'), findsWidgets);

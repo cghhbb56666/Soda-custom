@@ -161,7 +161,7 @@ void main() {
   });
 
   group('premium state round trip', () {
-    test('favourite moods, radio history and cover flow memory persist',
+    test('favourite moods and radio history persist',
         () {
       final data = Soda30Data.fresh();
       data.toggleFavoriteMood('夜晚');
@@ -171,12 +171,9 @@ void main() {
           kind: 'mood', label: '心情电台', seed: '夜晚', atMs: 456, mood: '夜晚'));
       expect(data.radioHistory.length, 1);
       expect(data.radioHistory.single.atMs, 456);
-      data.rememberCoverFlow(category: 4, key: 'library:smart', position: 2);
       final restored = Soda30Data.fresh()..applyJson(data.toJson());
       expect(restored.favoriteMoods, {'夜晚'});
       expect(restored.radioHistory.single.label, '心情电台');
-      expect(restored.coverFlowCategory, 4);
-      expect(restored.coverFlowPositions['library:smart'], 2);
     });
 
     test('deleting memory records only touches the timed log', () {
@@ -207,24 +204,6 @@ void main() {
       // Merging again does not duplicate history.
       Backup30.merge(text, target, targetData);
       expect(targetData.radioHistory.length, 1);
-    });
-  });
-
-  group('cover flow smart category 6.0', () {
-    test('smart rules become library items evaluated live', () {
-      final store = Store();
-      store.liked.add(song('a'));
-      store.playCounts[song('a').id] = 7;
-      store.playedSongs[song('a').id] = song('a');
-      final data = Soda30Data.instance;
-      data.smartRules.add(const SmartRule(name: '常听', minPlays: 5));
-      addTearDown(() =>
-          data.smartRules.removeWhere((r) => r.name == '常听'));
-      final items = soda60LibraryItems(store, CoverFlowLibraryCategory.smart);
-      expect(items.single.title, '常听');
-      expect(items.single.badge, '智能歌单');
-      expect(items.single.songs?.single.handle, 'a');
-      expect(CoverFlowLibraryCategory.smart.label, '智能歌单');
     });
   });
 

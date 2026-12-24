@@ -58,6 +58,8 @@ class AlbumItem {
     required this.line,
     this.type,
     this.year,
+    this.trackCount,
+    this.publishTime,
   });
 
   final String id;
@@ -74,9 +76,22 @@ class AlbumItem {
   /// Release year when the source row carries a publish time.
   final int? year;
 
+  /// Track count when the source row carries one (size).
+  final int? trackCount;
+
+  /// Release time in milliseconds, when the source row
+  /// carries one. The artist page features the newest
+  /// album by this; undated albums never win.
+  final int? publishTime;
+
   bool get isEpOrSingle {
     final t = (type ?? '').toLowerCase();
-    return t.contains('ep') || t.contains('single') || t.contains('单曲');
+    if (t.contains('ep') || t.contains('single') || t.contains('单曲')) {
+      return true;
+    }
+    if (t.contains('专辑') || t.contains('album')) return false;
+    final count = trackCount;
+    return count != null && count >= 1 && count <= 3;
   }
 
   Map<String, dynamic> toJson() => {
@@ -87,6 +102,8 @@ class AlbumItem {
         'line': line.name,
         'type': type,
         'year': year,
+        'trackCount': trackCount,
+        'publishTime': publishTime,
       };
 
   factory AlbumItem.fromJson(Map<String, dynamic> j) => AlbumItem(
@@ -100,6 +117,8 @@ class AlbumItem {
             ? j['type'] as String
             : null,
         year: (j['year'] as num?)?.toInt(),
+        trackCount: (j['trackCount'] as num?)?.toInt(),
+        publishTime: (j['publishTime'] as num?)?.toInt(),
       );
 }
 
@@ -254,6 +273,10 @@ class ApiExtra {
             type: type.isEmpty ? null : type,
             year: publishMs > 0
                 ? DateTime.fromMillisecondsSinceEpoch(publishMs).year
+                : null,
+            publishTime: publishMs > 0 ? publishMs : null,
+            trackCount: Api._i(item['size']) > 0
+                ? Api._i(item['size'])
                 : null,
           );
         })
@@ -509,20 +532,6 @@ class ApiExtra {
       // shelf falls back to albums grouped from the hot tracks.
       return found
           .where((a) => _norm(a.artist).contains(_norm(artist.name)))
-          .toList();
-    } catch (_) {
-      return const [];
-    }
-  }
-
-  /// Other artists the grouped search returns for this name,
-  /// minus the artist themself.
-  static Future<List<ArtistItem>> similarArtists(ArtistItem artist) async {
-    try {
-      final found = await _wyArtists(artist.name);
-      return found
-          .where(
-              (a) => a.id != artist.id && _norm(a.name) != _norm(artist.name))
           .toList();
     } catch (_) {
       return const [];
@@ -1222,5 +1231,202 @@ class ApiExtra {
             name == other || name.contains(other) || other.contains(name),
       ),
     );
+  }
+}
+
+/// Artist hero artwork from the Apple Music catalog: the
+/// tall editorial portrait plus the motion-art HLS loop
+/// when the artist has one. Read with the web player's
+/// anonymous token, cached until it expires; any failure
+/// returns null and the page keeps its existing cover.
+/// Only an exact name match counts.
+class ArtistHeroArtwork {
+  const ArtistHeroArtwork(
+      {this.imageUrl, this.videoUrl, this.genre, this.bio});
+  final String? imageUrl;
+  final String? videoUrl;
+
+  /// Genre line and editorial biography for the artist
+  /// info sheet, when the catalog carries them.
+  final String? genre;
+  final String? bio;
+}
+
+abstract final class AppleArtistArtwork {
+  static String? _token;
+  static DateTime? _tokenExpires;
+  static final Map<String, ArtistHeroArtwork?> _cache = {};
+
+  static Future<ArtistHeroArtwork?> fetch(String artistName) async {
+    final name = artistName.trim();
+    if (name.isEmpty) return null;
+    if (_cache.containsKey(name)) return _cache[name];
+    ArtistHeroArtwork? result;
+    try {
+      result = await _lookup(name);
+    } catch (_) {
+      result = null;
+    }
+    _cache[name] = result;
+    return result;
+  }
+
+  static Future<ArtistHeroArtwork?> _lookup(String name) async {
+    final token = await _webToken();
+    if (token == null) return null;
+    final uri = Uri.https('amp-api.music.apple.com',
+        '/v1/catalog/cn/search', {
+      'term': name,
+      'types': 'artists',
+      'limit': '5',
+      'extend': 'editorialVideo,editorialArtwork',
+    });
+    final response = await http.get(uri, headers: {
+      'Authorization': 'Bearer $token',
+      'Origin': 'https://music.apple.com',
+      'Referer': 'https://music.apple.com/',
+    }).timeout(const Duration(seconds: 6));
+    if (response.statusCode != 200) return null;
+    final json = jsonDecode(utf8.decode(response.bodyBytes));
+    final artists = (((json as Map)['results'] as Map?)?['artists']
+        as Map?)?['data'] as List?;
+    if (artists == null) return null;
+    for (final raw in artists) {
+      final attributes = (raw as Map)['attributes'] as Map?;
+      if (attributes == null) continue;
+      if (_normalized('${attributes['name'] ?? ''}') ==
+          _normalized(name)) {
+        return parse(attributes.cast<String, dynamic>());
+      }
+    }
+    return null;
+  }
+
+  /// Pure parse of one artist's attributes, testable
+  /// apart from the network.
+  static ArtistHeroArtwork? parse(Map<String, dynamic> attributes) {
+    String? videoUrl;
+    final video = attributes['editorialVideo'] as Map?;
+    for (final key in [
+      'motionArtistSquare1x1',
+      'motionArtistFullscreen16x9',
+      'motionArtistWide16x9',
+    ]) {
+      final candidate = (video?[key] as Map?)?['video'];
+      if (candidate is String && candidate.startsWith('https://')) {
+        videoUrl = candidate;
+        break;
+      }
+    }
+    String? imageUrl;
+    final editorial = attributes['editorialArtwork'] as Map?;
+    for (final key in ['centeredFullscreenBackground', 'bannerUber']) {
+      imageUrl = _artworkUrl(editorial?[key] as Map?);
+      if (imageUrl != null) break;
+    }
+    imageUrl ??= _artworkUrl(attributes['artwork'] as Map?);
+    if (imageUrl == null && videoUrl != null) {
+      for (final key in [
+        'motionArtistSquare1x1',
+        'motionArtistFullscreen16x9',
+      ]) {
+        imageUrl =
+            _artworkUrl((video?[key] as Map?)?['previewFrame'] as Map?);
+        if (imageUrl != null) break;
+      }
+    }
+    final genres = (attributes['genreNames'] as List? ?? const [])
+        .map((g) => '$g'.trim())
+        .where((g) => g.isNotEmpty)
+        .toList();
+    final notes = attributes['editorialNotes'] as Map?;
+    var bio = cleanBio('${notes?['standard'] ?? ''}');
+    if (bio.isEmpty) bio = cleanBio('${notes?['short'] ?? ''}');
+    if (imageUrl == null &&
+        videoUrl == null &&
+        genres.isEmpty &&
+        bio.isEmpty) {
+      return null;
+    }
+    return ArtistHeroArtwork(
+      imageUrl: imageUrl,
+      videoUrl: videoUrl,
+      genre: genres.isEmpty ? null : genres.join(' / '),
+      bio: bio.isEmpty ? null : bio,
+    );
+  }
+
+  /// Editorial notes arrive with light HTML; the info
+  /// sheet shows plain paragraphs.
+  static String cleanBio(String text) {
+    var out = text;
+    for (final tag in ['<br />', '<br/>', '<br>', '</p>']) {
+      out = out.replaceAll(tag, '\n\n');
+    }
+    out = out.replaceAll(RegExp(r'<[^>]+>'), '');
+    return out
+        .split('\n')
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .join('\n\n');
+  }
+
+  static String? _artworkUrl(Map? artwork) {
+    final template = artwork?['url'];
+    if (template is! String || !template.startsWith('https://')) {
+      return null;
+    }
+    return template.replaceAll('{w}', '1200').replaceAll('{h}', '1200');
+  }
+
+  static String _normalized(String text) =>
+      text.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]'), '');
+
+  static Future<String?> _webToken() async {
+    if (_token != null &&
+        _tokenExpires != null &&
+        _tokenExpires!.isAfter(DateTime.now())) {
+      return _token;
+    }
+    final page = await http
+        .get(Uri.parse('https://music.apple.com/cn/browse'), headers: {
+      'User-Agent':
+          'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+    }).timeout(const Duration(seconds: 8));
+    if (page.statusCode != 200) return null;
+    final scripts = RegExp(r'src="([^"]+\.js)"')
+        .allMatches(page.body)
+        .map((m) => m.group(1)!);
+    final jwt = RegExp(r'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+');
+    for (final script in scripts) {
+      final url =
+          script.startsWith('http') ? script : 'https://music.apple.com$script';
+      final js = await http
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 10));
+      if (js.statusCode != 200) continue;
+      final found = jwt.firstMatch(js.body)?.group(0);
+      if (found == null) continue;
+      _token = found;
+      _tokenExpires = _expiry(found) ??
+          DateTime.now().add(const Duration(hours: 1));
+      return found;
+    }
+    return null;
+  }
+
+  static DateTime? _expiry(String token) {
+    final parts = token.split('.');
+    if (parts.length != 3) return null;
+    try {
+      final payload = jsonDecode(
+          utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+      final exp = (payload as Map)['exp'];
+      if (exp is num) {
+        return DateTime.fromMillisecondsSinceEpoch(
+            (exp.toInt() - 60) * 1000);
+      }
+    } catch (_) {}
+    return null;
   }
 }

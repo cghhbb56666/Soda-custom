@@ -80,6 +80,21 @@ extension View {
     func adaptiveContent() -> some View {
         modifier(AdaptiveContentModifier())
     }
+
+    /// No top bar anywhere: only the navigation icons
+    /// float over the page, no bar material and no centre
+    /// title, at any scroll position. Page identity lives
+    /// in the in-content header / hero name.
+    func floatingDetailBar(isDark: Bool) -> some View {
+        self
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Visibility.hidden,
+                               for: .navigationBar)
+            .toolbarColorScheme(isDark ? ColorScheme.dark
+                                       : ColorScheme.light,
+                                for: .navigationBar)
+    }
 }
 
 struct PageTitleHeader: View {
@@ -87,9 +102,16 @@ struct PageTitleHeader: View {
     let title: String
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Text(title).font(.largeTitle.bold()).tracking(-0.5).lineLimit(1).minimumScaleFactor(0.7)
-            Spacer()
+            Text(title)
+                .font(.largeTitle.bold())
+                .tracking(-0.6)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .minimumScaleFactor(0.82)
+            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 2)
     }
 }
 
@@ -99,27 +121,57 @@ struct SodaSectionHeader: View {
     var subtitle: String? = nil
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    var actionIcon = "chevron.right"
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 8) {
                 Text(title).font(.title2.bold()).tracking(-0.4).lineLimit(1).minimumScaleFactor(0.7)
                 Spacer(minLength: 0)
                 if let actionTitle, let action {
-                    Button(actionTitle, action: action)
-                        .font(.caption.weight(.semibold))
-                        .frame(minHeight: SodaLayout.touchTarget)
+                    // A soft pill, not bare caption text: the
+                    // action reads as tappable at a glance and
+                    // keeps a full-height touch target.
+                    Button(action: action) {
+                        HStack(spacing: 3) {
+                            Text(actionTitle)
+                            Image(systemName: actionIcon)
+                                .font(.caption2.weight(.bold))
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(sodaAccentText)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 34)
+                        .background(SodaThemeTokens.accentSoft
+                            .opacity(scheme == .dark ? 0.28 : 0.85),
+                            in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(SodaPressButtonStyle())
+                    .frame(minHeight: SodaLayout.touchTarget)
                 }
             }
             if let subtitle {
-                Text(subtitle).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
     }
 }
 
-// detail hero: big centred artwork, title2 bold title,
-// secondary subtitle, metadata capsule, 60pt play/shuffle capsules.
+// Detail hero: immersive full-bleed artwork. The square cover
+// spans the whole width at the top, a mirrored blurred copy
+// extends it below, and both fade into the page background so
+// the title, subtitle, metadata and actions sit on the artwork
+// itself instead of under a centred card. Hero height is
+// max(width * 1.26, 480), capped at 560 so wide windows
+// (landscape, tablet) get a banner instead of a full screen
+// of cover.
 struct DetailHero<Actions: View>: View {
     @Environment(\.sodaPalette) private var sodaPalette
     let cover: String?
@@ -127,33 +179,86 @@ struct DetailHero<Actions: View>: View {
     var subtitle: String? = nil
     var metadata: String? = nil
     var circular = false
+    /// Artist page: portrait fills the hero, the name sits
+    /// large and centred over its lower fade, and the
+    /// actions are the info / play / favourite circles.
+    /// No round avatar, no subtitle or count line.
+    var artistStyle = false
+    /// Motion-art HLS loop over the still artwork (artist
+    /// pages with dynamic artwork). Nil keeps the still.
+    var motionURL: String? = nil
     /// When set, the subtitle is a button (album page: tap the
     /// artist name to open the artist page).
     var onSubtitleTap: (() -> Void)? = nil
     @ViewBuilder var actions: () -> Actions
+    @State private var availableWidth: CGFloat =
+        min(UIScreen.main.bounds.width, 520)
+
+    private var heroHeight: CGFloat {
+        artistStyle
+            ? min(max(availableWidth * 1.42, 540), 640)
+            : min(max(availableWidth * 1.26, 480), 560)
+    }
+    private var titleShadow: Color {
+        sodaPalette.isDark ? .black.opacity(0.65) : .white.opacity(0.8)
+    }
+
     var body: some View {
-        VStack(spacing: 0) {
-                // Container-driven: fills the available column up
-                // to 340pt, shrinks in split view, never the screen.
-                CoverImage(cover: cover, large: true)
-                    .aspectRatio(1, contentMode: .fit)
-                    .frame(maxWidth: 340)
-                    .padding(.horizontal, SodaLayout.inset)
+        ZStack(alignment: .bottom) {
+            DetailHeroArtwork(cover: cover, width: availableWidth,
+                              height: heroHeight,
+                              isDark: sodaPalette.isDark)
+                .equatable()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            if let motionURL {
+                ArtistMotionView(urlString: motionURL)
+                    .frame(width: availableWidth, height: heroHeight)
                     .clipped()
-                    .clipShape(circular ? SodaAnyShape(Circle())
-                               : SodaAnyShape(RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous)))
-                    .overlay {
-                        if circular {
-                            Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                        } else {
-                            RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                        }
+                    .mask {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0),
+                                .init(color: .black, location: 0.68),
+                                .init(color: .black.opacity(0.62),
+                                      location: 0.85),
+                                .init(color: .clear, location: 1),
+                            ],
+                            startPoint: .top, endPoint: .bottom)
                     }
-                    .shadow(color: .black.opacity(0.20), radius: 20, y: 12)
-                Text(title).font(.title2.bold()).tracking(-0.5)
-                    .multilineTextAlignment(.center).lineLimit(2)
-                    .padding(.top, 24).padding(.horizontal, SodaLayout.inset)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            VStack(spacing: 0) {
+                if circular && !artistStyle {
+                    // Artist pages keep a real round portrait
+                    // over the full-bleed backdrop.
+                    CoverImage(cover: cover, large: true)
+                        .frame(width: 104, height: 104)
+                        .clipped()
+                        .clipShape(Circle())
+                        .overlay(Circle().strokeBorder(
+                            .white.opacity(0.85), lineWidth: 3))
+                        .shadow(color: .black.opacity(0.35),
+                                radius: 18, y: 8)
+                        .accessibilityHidden(true)
+                }
+                Text(title)
+                    .font(.system(size: artistStyle ? 40 : 28,
+                                  weight: .bold))
+                    .tracking(-0.6)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .minimumScaleFactor(0.8)
+                    .foregroundStyle(artistStyle ? Color.white
+                                     : Color.primary)
+                    .shadow(color: artistStyle
+                            ? .black.opacity(0.45) : titleShadow,
+                            radius: 8, y: 2)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.top, circular ? 16 : 24)
+                    .padding(.horizontal, SodaLayout.inset)
                 if let subtitle, !subtitle.isEmpty {
                     if let onSubtitleTap {
                         Button(action: onSubtitleTap) {
@@ -163,7 +268,8 @@ struct DetailHero<Actions: View>: View {
                                 Image(systemName: "chevron.right")
                                     .font(.caption2.weight(.semibold))
                             }
-                            .foregroundStyle(sodaColor)
+                            .foregroundStyle(sodaAccentText)
+                            .shadow(color: titleShadow, radius: 6, y: 1)
                             .frame(minHeight: SodaLayout.touchTarget)
                             .contentShape(Rectangle())
                         }
@@ -171,38 +277,203 @@ struct DetailHero<Actions: View>: View {
                         .padding(.horizontal, SodaLayout.inset)
                         .accessibilityLabel("打开歌手 \(subtitle)")
                     } else {
-                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
-                            .lineLimit(1).padding(.top, 8)
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .shadow(color: titleShadow, radius: 6, y: 1)
+                            .padding(.top, 8)
                             .padding(.horizontal, SodaLayout.inset)
                     }
                 }
                 if let metadata, !metadata.isEmpty {
-                    Text(metadata).font(.footnote.weight(.semibold)).tracking(0.2)
-                        .foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
-                        .padding(.horizontal, 12).padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                        .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
-                        .padding(.top, 12)
+                    Text(metadata)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .monospacedDigit()
+                        .shadow(color: titleShadow, radius: 6, y: 1)
+                        .padding(.top, 8)
+                        .padding(.horizontal, SodaLayout.inset)
                 }
-                actions().padding(.top, 16)
+                actions()
+                    .padding(.top, 18)
                     .padding(.horizontal, SodaLayout.inset)
+            }
+            .frame(maxWidth: .infinity)
+            // Room for the artwork fade to finish before the
+            // first section header, so hero and list read as
+            // one surface instead of two stacked blocks.
+            .padding(.bottom, 18)
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 20).padding(.bottom, 20)
+        .frame(height: heroHeight)
+        .clipped()
         .background {
-            ZStack {
-                CoverImage(cover: cover, large: true)
-                    .blur(radius: 60)
-                    .opacity(0.38)
-                    .scaleEffect(1.3)
-                LinearGradient(
-                    colors: [sodaPalette.background.opacity(0.25),
-                             sodaPalette.background.opacity(0.88),
-                             sodaPalette.background],
-                    startPoint: .top, endPoint: .bottom)
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear {
+                        if geometry.size.width > 0 {
+                            availableWidth = geometry.size.width
+                        }
+                    }
+                    .onChange(of: geometry.size.width) { width in
+                        if width > 0 { availableWidth = width }
+                    }
             }
-            .clipped()
-            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Silent looping motion artwork. Pauses off-screen and
+/// under Reduce Motion; the still artwork underneath
+/// shows until the first frame lands and whenever the
+/// stream fails.
+struct ArtistMotionView: View {
+    let urlString: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var player: AVPlayer?
+    @State private var endObserver: NSObjectProtocol?
+    var body: some View {
+        Group {
+            if let player {
+                ArtistMotionPlayerLayer(player: player)
+            } else {
+                Color.clear
+            }
+        }
+        .onAppear { start() }
+        .onDisappear { stop() }
+        .onChange(of: reduceMotion) { _ in
+            if reduceMotion { player?.pause() } else { player?.play() }
+        }
+    }
+    private func start() {
+        guard player == nil, let url = URL(string: urlString)
+        else { return }
+        let item = AVPlayerItem(url: url)
+        let av = AVPlayer(playerItem: item)
+        av.isMuted = true
+        av.actionAtItemEnd = .none
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item, queue: .main) { _ in
+            av.seek(to: .zero)
+            av.play()
+        }
+        player = av
+        if !reduceMotion { av.play() }
+    }
+    private func stop() {
+        player?.pause()
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        player = nil
+    }
+}
+
+private struct ArtistMotionPlayerLayer: UIViewRepresentable {
+    let player: AVPlayer
+    final class LayerView: UIView {
+        let playerLayer = AVPlayerLayer()
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            playerLayer.videoGravity = .resizeAspectFill
+            layer.addSublayer(playerLayer)
+        }
+        required init?(coder: NSCoder) { fatalError() }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            playerLayer.frame = bounds
+        }
+    }
+    func makeUIView(context: Context) -> LayerView {
+        let view = LayerView()
+        view.playerLayer.player = player
+        return view
+    }
+    func updateUIView(_ view: LayerView, context: Context) {
+        view.playerLayer.player = player
+    }
+}
+
+/// The hero artwork as an equatable leaf: square cover on top
+/// fading out over its lower fifth, a mirrored blurred copy
+/// underneath extending the picture to the hero's full height,
+/// the whole stack masked so it dissolves into the page, plus
+/// a bottom scrim in dark themes and a top scrim so the
+/// navigation bar stays legible over bright covers. Scrolling
+/// re-renders the hero every frame; the blur must not.
+struct DetailHeroArtwork: View, Equatable {
+    let cover: String?
+    let width: CGFloat
+    let height: CGFloat
+    let isDark: Bool
+    var body: some View {
+        let mirrorTop = width * 0.74
+        let mirrorHeight = max(width, height - mirrorTop)
+        let mirrorFadeEnd = min(1, (width * 0.16) / max(mirrorHeight, 1))
+        ZStack(alignment: .top) {
+            CoverImage(cover: cover, large: true)
+                .frame(width: width, height: mirrorHeight)
+                .clipped()
+                .blur(radius: 18)
+                .scaleEffect(x: 1.08, y: -1.08)
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .black, location: mirrorFadeEnd),
+                            .init(color: .black, location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                }
+                .offset(y: mirrorTop)
+            CoverImage(cover: cover, large: true)
+                .frame(width: width, height: width)
+                .clipped()
+                .mask {
+                    LinearGradient(
+                        stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.80),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom)
+                }
+            if isDark {
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: .black.opacity(0.24), location: 0.48),
+                        .init(color: .black.opacity(0.45), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom)
+                    .frame(height: height * 0.42)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+            }
+            LinearGradient(
+                colors: [isDark ? .black.opacity(0.38)
+                                : .white.opacity(0.30), .clear],
+                startPoint: .top, endPoint: .bottom)
+                .frame(height: 120)
+                .frame(maxHeight: .infinity, alignment: .top)
+        }
+        .frame(width: width, height: height, alignment: .top)
+        .clipped()
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black, location: 0.68),
+                    .init(color: .black.opacity(0.62), location: 0.85),
+                    .init(color: .clear, location: 1),
+                ],
+                startPoint: .top, endPoint: .bottom)
         }
     }
 }
@@ -213,8 +484,10 @@ struct SodaAnyShape: Shape {
     func path(in rect: CGRect) -> Path { pathFn(rect) }
 }
 
-// primary actions: 60pt capsules, accent gradient play,
-// glass shuffle, spacing 12.
+// Primary actions: one row, shuffle as a 56pt glass circle,
+// play as the wide inverted capsule (theme ink fill, page
+// colour label), 12pt apart. The favourite circle the caller
+// adds beside this row completes the set.
 struct PlayShuffleActions: View {
     @Environment(\.sodaPalette) private var sodaPalette
     @EnvironmentObject var player: Player
@@ -230,23 +503,54 @@ struct PlayShuffleActions: View {
         }
     }
     var body: some View {
-        HStack(spacing: SodaSpacing.md) {
-            SodaButton(title: "播放全部", icon: "play.fill", style: .primary) {
-                player.shuffle = false
-                if let first = songs.first {
-                    recordAccepted(first)
-                    player.play(first, in: songs)
-                }
-            }
-            .disabled(songs.isEmpty)
-            SodaButton(title: "随机播放", icon: "shuffle", style: .secondary) {
+        HStack(spacing: 12) {
+            Button {
                 player.shuffle = true
                 if let song = songs.randomElement() {
                     recordAccepted(song)
                     player.play(song, in: songs)
                 }
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 56, height: 56)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(Circle().strokeBorder(
+                        Color.primary.opacity(0.10),
+                        lineWidth: SodaElevation.hairline))
+                    .shadow(color: .black.opacity(0.10),
+                            radius: 10, y: 4)
+                    .contentShape(Circle())
             }
+            .buttonStyle(SodaPressButtonStyle())
             .disabled(songs.isEmpty)
+            .opacity(songs.isEmpty ? 0.45 : 1)
+            .accessibilityLabel("随机播放")
+            Button {
+                player.shuffle = false
+                if let first = songs.first {
+                    recordAccepted(first)
+                    player.play(first, in: songs)
+                }
+            } label: {
+                Label("播放", systemImage: "play.fill")
+                    .font(.headline)
+                    .frame(minWidth: 116, maxWidth: .infinity)
+                    .frame(height: 56)
+                    .foregroundStyle(sodaPalette.background)
+                    .background(sodaPalette.text, in: Capsule())
+                    .overlay(Capsule().strokeBorder(
+                        Color.primary.opacity(0.08),
+                        lineWidth: SodaElevation.hairline))
+                    .shadow(color: .black.opacity(0.18),
+                            radius: 14, y: 6)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(SodaPressButtonStyle())
+            .disabled(songs.isEmpty)
+            .opacity(songs.isEmpty ? 0.45 : 1)
+            .accessibilityLabel("播放全部")
         }
     }
 }
@@ -289,16 +593,95 @@ struct SodaCard<Content: View>: View {
     @ViewBuilder var content: () -> Content
     var body: some View { content().background(SodaThemeTokens.card(scheme), in: RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous)).overlay(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous).strokeBorder(SodaThemeTokens.separator(scheme), lineWidth: SodaElevation.hairline)).shadow(color: .black.opacity(SodaElevation.cardShadowOpacity), radius: SodaElevation.cardShadowRadius, y: SodaElevation.cardShadowY) }
 }
+/// Shared centred state treatment: the symbol sits in a
+/// soft accent disc, title and message stack at reading
+/// width. Empty, loading and error pages all land the same
+/// way instead of each inventing its own spacing.
+private struct SodaStateDisc<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    @ViewBuilder var content: () -> Content
+    var body: some View {
+        content()
+            .frame(width: 64, height: 64)
+            .background(SodaThemeTokens.accentSoft
+                .opacity(scheme == .dark ? 0.26 : 0.8),
+                in: Circle())
+            .overlay(Circle().strokeBorder(
+                Color.primary.opacity(0.05),
+                lineWidth: SodaElevation.hairline))
+    }
+}
 struct SodaEmptyState: View {
     @Environment(\.sodaPalette) private var sodaPalette
     let title: String; let icon: String; var message: String? = nil
-    var body: some View { VStack(spacing: SodaSpacing.md) { Image(systemName: icon).font(.title2).foregroundStyle(sodaColor); Text(title).font(.headline); if let message { Text(message).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center) } }.padding(SodaSpacing.xxl).frame(maxWidth: .infinity) }
+    var body: some View {
+        VStack(spacing: SodaSpacing.md) {
+            SodaStateDisc {
+                Image(systemName: icon)
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(sodaAccentText)
+            }
+            Text(title)
+                .font(.headline.weight(.semibold)).tracking(-0.2)
+                .multilineTextAlignment(.center)
+            if let message {
+                Text(message)
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .frame(maxWidth: 320)
+            }
+        }
+        .padding(.horizontal, SodaSpacing.xxl)
+        .padding(.vertical, SodaSpacing.xxxl)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+    }
 }
-struct SodaLoadingState: View { var text = "正在加载"; var body: some View { VStack(spacing: SodaSpacing.md) { ProgressView(); Text(text).font(.subheadline).foregroundStyle(.secondary) }.frame(maxWidth: .infinity).padding(SodaSpacing.xxl) } }
+struct SodaLoadingState: View {
+    @Environment(\.sodaPalette) private var sodaPalette
+    var text = "正在加载"
+    var body: some View {
+        VStack(spacing: SodaSpacing.md) {
+            SodaStateDisc {
+                ProgressView().tint(sodaColor)
+            }
+            Text(text)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, SodaSpacing.xxl)
+        .padding(.vertical, SodaSpacing.xxxl)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(text)
+    }
+}
 struct SodaErrorState: View {
     @Environment(\.sodaPalette) private var sodaPalette
     let message: String; var retry: (() -> Void)? = nil
-    var body: some View { VStack(spacing: SodaSpacing.md) { Image(systemName: "exclamationmark.triangle").foregroundStyle(sodaColor); Text(message).font(.subheadline).multilineTextAlignment(.center); if let retry { SodaButton(title: "重试", icon: "arrow.clockwise", kind: .secondary, expands: false, action: retry) } }.padding(SodaSpacing.xxl).frame(maxWidth: .infinity) }
+    var body: some View {
+        VStack(spacing: SodaSpacing.md) {
+            SodaStateDisc {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.title2.weight(.medium))
+                    .foregroundStyle(sodaAccentText)
+            }
+            Text(message)
+                .font(.subheadline).foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+                .frame(maxWidth: 320)
+            if let retry {
+                SodaButton(title: "重试", icon: "arrow.clockwise",
+                           kind: .secondary, expands: false,
+                           action: retry)
+            }
+        }
+        .padding(.horizontal, SodaSpacing.xxl)
+        .padding(.vertical, SodaSpacing.xxxl)
+        .frame(maxWidth: .infinity)
+    }
 }
 
 // MARK: - UI 2.0 page components
@@ -315,17 +698,27 @@ struct SodaPageHeader: View {
     var subtitleInk: Color? = nil
     var eyebrowInk: Color? = nil
     var body: some View {
-        VStack(alignment: .leading, spacing: SodaSpacing.xs) {
-            Text(eyebrow).font(.caption.weight(.bold)).tracking(1.6)
+        VStack(alignment: .leading, spacing: SodaSpacing.sm) {
+            Text(eyebrow)
+                .font(.caption.weight(.bold))
+                .tracking(1.7)
                 .foregroundStyle(eyebrowInk ?? sodaAccentText)
                 .textCase(.uppercase)
-            Text(title).font(SodaTypography.pageTitle).tracking(-0.8)
+                .lineLimit(1)
+            Text(title)
+                .font(SodaTypography.pageTitle)
+                .tracking(-0.9)
                 .foregroundStyle(titleInk ?? .primary)
-                .lineLimit(1).minimumScaleFactor(0.72)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .minimumScaleFactor(0.78)
             if let subtitle {
-                Text(subtitle).font(.subheadline)
+                Text(subtitle)
+                    .font(.subheadline)
                     .foregroundStyle(subtitleInk ?? .secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,32 +734,91 @@ struct SodaQuickAction: View {
     var count: Int? = nil
     var emphasized = false
     @Environment(\.colorScheme) private var scheme
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: SodaSpacing.md) {
-            HStack {
-                Image(systemName: icon).font(.headline.weight(.semibold))
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: icon)
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(emphasized ? sodaOnAccent : sodaColor)
-                    .frame(width: 38, height: 38)
-                    .background(emphasized ? AnyShapeStyle(sodaGradient) : AnyShapeStyle(SodaThemeTokens.accentSoft.opacity(scheme == .dark ? 0.22 : 0.75)),
-                                in: RoundedRectangle(cornerRadius: SodaRadius.control, style: .continuous))
-                Spacer()
+                    .frame(width: 40, height: 40)
+                    .background(
+                        emphasized
+                            ? AnyShapeStyle(Color.white.opacity(0.16))
+                            : AnyShapeStyle(SodaThemeTokens.accentSoft.opacity(
+                                scheme == .dark ? 0.24 : 0.78)),
+                        in: RoundedRectangle(
+                            cornerRadius: SodaRadius.control, style: .continuous))
+                Spacer(minLength: 4)
                 if let count {
-                    Text("\(count)").font(.caption.weight(.bold)).monospacedDigit()
-                        .foregroundStyle(.secondary)
+                    Text("\(count)")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(emphasized
+                            ? sodaOnAccent.opacity(0.88) : Color.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            emphasized ? Color.white.opacity(0.14)
+                                : Color.primary.opacity(0.045),
+                            in: Capsule())
                 }
+                Image(systemName: "arrow.up.right")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(emphasized
+                        ? sodaOnAccent.opacity(0.72) : Color.secondary.opacity(0.65))
             }
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline).foregroundStyle(.primary).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.headline.weight(.semibold))
+                    .tracking(-0.2)
+                    .foregroundStyle(emphasized ? sodaOnAccent : Color.primary)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(emphasized
+                        ? sodaOnAccent.opacity(0.78) : Color.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(SodaSpacing.lg)
-        .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
-        .background(SodaThemeTokens.card(scheme).opacity(0.88),
-                    in: RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous)
-            .strokeBorder(SodaThemeTokens.separator(scheme), lineWidth: 0.5))
-        .contentShape(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
+        .frame(maxWidth: .infinity, minHeight: 114, alignment: .leading)
+        .background {
+            if emphasized {
+                shape.fill(sodaGradient)
+            } else {
+                shape.fill(SodaThemeTokens.card(scheme).opacity(0.92))
+            }
+        }
+        .overlay {
+            shape.strokeBorder(
+                emphasized ? Color.white.opacity(0.22)
+                    : SodaThemeTokens.separator(scheme),
+                lineWidth: 0.6)
+        }
+        .overlay(alignment: .topTrailing) {
+            if !emphasized {
+                Circle()
+                    .fill(sodaColor.opacity(scheme == .dark ? 0.10 : 0.065))
+                    .frame(width: 84, height: 84)
+                    .blur(radius: 24)
+                    .offset(x: 22, y: -28)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .clipShape(shape)
+        .shadow(
+            color: emphasized ? sodaDeep.opacity(0.20)
+                : Color.black.opacity(scheme == .dark
+                    ? SodaElevation.cardShadowOpacity : 0.04),
+            radius: emphasized ? 16 : SodaElevation.cardShadowRadius,
+            x: 0, y: emphasized ? 8 : SodaElevation.cardShadowY)
+        .contentShape(shape)
     }
 }
 
@@ -409,11 +861,12 @@ struct SodaResultCard: View {
             }
             Image(systemName: "chevron.right").font(.caption.weight(.bold)).foregroundStyle(.tertiary)
         }
-        .padding(SodaSpacing.md)
+        .padding(14)
         .background(SodaThemeTokens.card(scheme).opacity(0.88),
                     in: RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: SodaRadius.card, style: .continuous)
-            .strokeBorder(SodaThemeTokens.separator(scheme), lineWidth: 0.5))
+            .strokeBorder(SodaThemeTokens.separator(scheme),
+                          lineWidth: SodaElevation.hairline))
         .contentShape(Rectangle())
     }
 }
@@ -455,6 +908,34 @@ enum SodaMotion {
     static func pressedScale(reduceMotion: Bool, isPressed: Bool) -> CGFloat {
         isPressed && !reduceMotion ? 0.97 : 1
     }
+    /// Interactive spring for finger-driven surfaces: follows
+    /// the release velocity instead of a fixed ease, and
+    /// settles without a hard stop.
+    static func interactiveSpring(reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        return .spring(response: 0.38, dampingFraction: 0.86)
+    }
+    /// Resistance past a limit, so a drag that cannot go
+    /// further still moves a little and springs back.
+    static func rubberBand(_ value: CGFloat, limit: CGFloat) -> CGFloat {
+        guard limit > 0 else { return value }
+        let sign: CGFloat = value < 0 ? -1 : 1
+        let x = abs(value)
+        return sign * limit * x / (x + limit)
+    }
+    /// 0 at rest, 1 at a full-page drag: drives the scale,
+    /// corner radius and dimming that move with the finger.
+    static func dragProgress(offset: CGFloat,
+                             pageLength: CGFloat) -> CGFloat {
+        guard pageLength > 0 else { return 0 }
+        return min(max(offset / pageLength, 0), 1)
+    }
+    static func dragScale(progress: CGFloat) -> CGFloat {
+        1 - 0.06 * min(max(progress, 0), 1)
+    }
+    static func dragCornerRadius(progress: CGFloat) -> CGFloat {
+        28 * min(max(progress, 0), 1)
+    }
 }
 
 extension SodaLayout {
@@ -485,7 +966,7 @@ extension SodaLayout {
 
 enum SodaElevation {
     static let cardShadowOpacity: Double = 0.08
-    static let cardShadowRadius: CGFloat = 14
+    static let cardShadowRadius: CGFloat = 8
     static let cardShadowY: CGFloat = 6
     static let floatingShadowOpacity: Double = 0.16
     static let floatingShadowRadius: CGFloat = 20
@@ -680,9 +1161,12 @@ struct SodaArtwork: View {
                         .accessibilityHidden(true)
                 }
             }
-            .shadow(color: .black.opacity(size > 60 ? 0.16 : 0.08),
-                    radius: size > 60 ? 14 : 5,
-                    y: size > 60 ? 8 : 2)
+            // List-row artwork carries no shadow: a blurred
+            // shadow per row is an offscreen pass the scroll
+            // has to composite for every visible cover.
+            .shadow(color: .black.opacity(size > 60 ? 0.16 : 0),
+                    radius: size > 60 ? 14 : 0,
+                    y: size > 60 ? 8 : 0)
             .accessibilityHidden(true)
     }
 }
@@ -873,6 +1357,7 @@ struct SodaSegmentedControl: View {
 /// Label / value row used across settings and detail metadata.
 struct SodaSettingsRow: View {
     @Environment(\.sodaPalette) private var sodaPalette
+    @Environment(\.colorScheme) private var scheme
     let title: String
     var value: String? = nil
     var icon: String? = nil
@@ -881,9 +1366,14 @@ struct SodaSettingsRow: View {
         HStack(spacing: SodaSpacing.md) {
             if let icon {
                 Image(systemName: icon)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(sodaColor)
-                    .frame(width: 28)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(sodaAccentText)
+                    .frame(width: 30, height: 30)
+                    .background(SodaThemeTokens.accentSoft
+                        .opacity(scheme == .dark ? 0.28 : 0.85),
+                        in: RoundedRectangle(
+                            cornerRadius: SodaRadius.control,
+                            style: .continuous))
                     .accessibilityHidden(true)
             }
             Text(title).foregroundStyle(.primary).lineLimit(1)
@@ -925,5 +1415,100 @@ extension View {
     /// room to pull up to full height.
     func sodaBottomSheet(_ size: SodaSheetSize = .medium) -> some View {
         modifier(SodaBottomSheetModifier(size: size))
+    }
+}
+
+/// Drag open / close values shared by every presented
+/// surface, matching HAoMusic: the mini player expands on
+/// a 28pt upward drag (72pt predicted), presented pages
+/// follow the finger down and dismiss past 110pt (190pt
+/// predicted), springing back otherwise.
+enum SodaDragMetrics {
+    static let dismissDistance: CGFloat = 110
+    static let dismissPrediction: CGFloat = 190
+    static let expandDistance: CGFloat = 28
+    static let expandPrediction: CGFloat = 72
+    static let indicatorWidth: CGFloat = 36
+    static let indicatorHeight: CGFloat = 5
+
+    static func shouldDismiss(translation: CGFloat,
+                              predicted: CGFloat) -> Bool {
+        translation > dismissDistance
+            || predicted > dismissPrediction
+    }
+
+    static func shouldExpand(translation: CGFloat,
+                             predicted: CGFloat) -> Bool {
+        translation < -expandDistance
+            || predicted < -expandPrediction
+    }
+}
+
+/// Drag-down-to-close for full-screen covers: the page
+/// follows the finger, a grabber sits at the top, and
+/// releasing past the threshold dismisses while a short
+/// drag springs back.
+private struct SodaDragDismissModifier: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var offset: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(SodaMotion.dragScale(
+                progress: SodaMotion.dragProgress(
+                    offset: offset, pageLength: 700)))
+            .clipShape(RoundedRectangle(
+                cornerRadius: SodaMotion.dragCornerRadius(
+                    progress: SodaMotion.dragProgress(
+                        offset: offset, pageLength: 700)),
+                style: .continuous))
+            .offset(y: offset)
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(.primary.opacity(0.45))
+                    .frame(width: SodaDragMetrics.indicatorWidth,
+                           height: SodaDragMetrics.indicatorHeight)
+                    .padding(.top, 8)
+                    .accessibilityHidden(true)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 3,
+                            coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !reduceMotion else { return }
+                        offset = max(value.translation.height, 0)
+                    }
+                    .onEnded { value in
+                        if SodaDragMetrics.shouldDismiss(
+                            translation: value.translation.height,
+                            predicted: value.predictedEndTranslation.height) {
+                            dismiss()
+                        } else {
+                            withAnimation(.spring(response: 0.38,
+                                                  dampingFraction: 0.86)) {
+                                offset = 0
+                            }
+                        }
+                    })
+    }
+}
+
+extension View {
+    func sodaDragDismiss() -> some View {
+        modifier(SodaDragDismissModifier())
+    }
+    /// Full-screen covers sit on a black presentation
+    /// layer by default: dragging the player down showed
+    /// that black layer instead of the page underneath,
+    /// unlike Apple Music where the page itself shows.
+    /// Clear it so the drag reveals the app.
+    @ViewBuilder
+    func sodaClearPresentationBackground() -> some View {
+        if #available(iOS 16.4, *) {
+            self.presentationBackground(.clear)
+        } else {
+            self
+        }
     }
 }

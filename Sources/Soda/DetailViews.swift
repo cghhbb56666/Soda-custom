@@ -21,45 +21,44 @@ enum DetailCatalog {
         return digits.isEmpty ? nil : Int(digits)
     }
 
-    /// EP / single shelf: three tracks or fewer. An album with
-    /// no known count stays on the album shelf.
+    /// EP / single shelf. The catalog's own kind wins when it
+    /// carries one; otherwise three tracks or fewer. An album
+    /// with no known kind and no known count stays on the
+    /// album shelf, and a zero count is unknown, not a single.
     static func isEPOrSingle(_ album: AlbumHit) -> Bool {
-        guard let count = trackCount(detail: album.detail) else { return false }
-        return count <= 3
-    }
-
-    struct Collaborator: Identifiable, Equatable {
-        var name: String
-        var cover: String?
-        var id: String { name }
-    }
-
-    /// Artists who actually appear alongside this one in the
-    /// loaded songs, most frequent first. This is the honest
-    /// similar-artist shelf available without a dedicated
-    /// endpoint: every name here sang on a song on this page.
-    static func collaborators(songs: [Song], excluding artist: String,
-                              limit: Int = 12) -> [Collaborator] {
-        var counts: [String: Int] = [:]
-        var covers: [String: String] = [:]
-        var order: [String] = []
-        for song in songs {
-            for raw in song.artist.components(
-                separatedBy: CharacterSet(charactersIn: "/、&")) {
-                let name = raw.trimmingCharacters(in: .whitespaces)
-                guard !name.isEmpty,
-                      name.lowercased() != artist.lowercased() else { continue }
-                if counts[name] == nil { order.append(name) }
-                counts[name, default: 0] += 1
-                if covers[name] == nil, let cover = song.cover {
-                    covers[name] = cover
-                }
+        if let type = album.type?.lowercased(), !type.isEmpty {
+            if type.contains("ep") || type.contains("single")
+                || type.contains("单曲") { return true }
+            if type.contains("专辑") || type.contains("album") {
+                return false
             }
         }
-        return order
-            .sorted { (counts[$0] ?? 0) > (counts[$1] ?? 0) }
-            .prefix(limit)
-            .map { Collaborator(name: $0, cover: covers[$0]) }
+        guard let count = trackCount(detail: album.detail) else { return false }
+        return count >= 1 && count <= 3
+    }
+
+    /// Hot singles are the head of the artist's song list,
+    /// always shown when songs exist — no count threshold
+    /// hiding the section on smaller catalogs.
+    static func hotSingles(_ songs: [Song], limit: Int = 10) -> [Song] {
+        Array(songs.prefix(limit))
+    }
+
+    /// The artist page opens the full catalogue from inside
+    /// the hot-singles section, so the entry only earns its
+    /// row when songs exist beyond the hot singles; at or
+    /// under the limit the section already is every song.
+    static func hasSongsBeyondHotSingles(total: Int,
+                                         featured: Int) -> Bool {
+        total > featured && featured > 0
+    }
+
+    /// Songs after the hot singles, in catalogue order. Hot
+    /// singles plus this remainder is the whole list, which
+    /// is what the expanded section plays from.
+    static func songsAfterHotSingles(_ songs: [Song],
+                                     featuredCount: Int) -> [Song] {
+        Array(songs.dropFirst(max(featuredCount, 0)))
     }
 
     /// Albums grouped out of loaded songs, for when album
@@ -88,6 +87,36 @@ enum DetailCatalog {
         }
     }
 
+    /// Album search can return the same album more than once
+    /// (same title and artist, different ids); a shelf showing
+    /// it twice reads as a bug. First occurrence wins.
+    static func dedupedAlbums(_ albums: [AlbumHit]) -> [AlbumHit] {
+        var seen = Set<String>()
+        return albums.filter {
+            seen.insert($0.name.lowercased() + "|"
+                        + $0.artist.lowercased()).inserted
+        }
+    }
+
+    /// Newest release by publish time; albums without a
+    /// date never win over dated ones, and with no dates
+    /// at all there is no honest "latest" to feature.
+    static func latestAlbum(_ albums: [AlbumHit]) -> AlbumHit? {
+        albums.filter { ($0.publishTime ?? 0) > 0 }
+            .max { ($0.publishTime ?? 0) < ($1.publishTime ?? 0) }
+    }
+
+    /// "2026年7月3日" for the latest-album card.
+    static func releaseDateText(_ album: AlbumHit) -> String? {
+        guard let publishTime = album.publishTime, publishTime > 0
+        else { return nil }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月d日"
+        return f.string(from: Date(
+            timeIntervalSince1970: Double(publishTime) / 1000))
+    }
+
     static func isLocalAlbum(_ album: AlbumHit) -> Bool {
         album.id.hasPrefix("local:")
     }
@@ -101,11 +130,11 @@ struct DetailCardShelf<Cards: View>: View {
     var subtitle: String? = nil
     @ViewBuilder var cards: () -> Cards
     var body: some View {
-        VStack(alignment: .leading, spacing: SodaSpacing.md) {
+        VStack(alignment: .leading, spacing: 14) {
             SodaSectionHeader(title: title, subtitle: subtitle)
                 .padding(.horizontal, SodaLayout.inset)
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: SodaSpacing.md) {
+                HStack(alignment: .top, spacing: 16) {
                     cards()
                 }
                 .padding(.horizontal, SodaLayout.inset)
@@ -120,34 +149,61 @@ struct DetailCoverCard: View {
     let subtitle: String
     var circular = false
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            CoverImage(cover: cover)
-                .frame(width: 128, height: 128)
-                .clipped()
-                .clipShape(circular ? SodaAnyShape(Circle())
-                           : SodaAnyShape(RoundedRectangle(
-                               cornerRadius: SodaRadius.cover, style: .continuous)))
-                .overlay {
-                    if circular {
-                        Circle().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                    } else {
-                        RoundedRectangle(cornerRadius: SodaRadius.cover, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        if circular {
+            // Round portrait card: centred name
+            // under it, nothing else.
+            VStack(spacing: 8) {
+                CoverImage(cover: cover)
+                    .frame(width: 100, height: 100)
+                    .clipped()
+                    .clipShape(Circle())
+                    .overlay(Circle().strokeBorder(
+                        Color.primary.opacity(0.08), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.14),
+                            radius: 12, y: 6)
+                Text(title)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .frame(width: 100)
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(title)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                CoverImage(cover: cover)
+                    .frame(width: 152, height: 152)
+                    .clipped()
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: SodaLayout.coverRadius,
+                        style: .continuous))
+                    .overlay {
+                        RoundedRectangle(
+                            cornerRadius: SodaLayout.coverRadius,
+                            style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08),
+                                          lineWidth: SodaElevation.hairline)
                     }
-                }
-                .shadow(color: .black.opacity(0.16), radius: 10, y: 6)
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .frame(width: 128, alignment: .leading)
-            Text(subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(width: 128, alignment: .leading)
+                    .shadow(color: .black.opacity(0.14),
+                            radius: 12, y: 6)
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    // Reserve two lines so subtitles align
+                    // across the shelf whether a title wraps
+                    // or not.
+                    .frame(width: 152, height: 40,
+                           alignment: .topLeading)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(width: 152, alignment: .leading)
+            }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
     }
 }
 
@@ -160,16 +216,14 @@ struct ArtistView: View {
     @State private var songs: [Song] = []
     @State private var loading = true
     @State private var albums: [AlbumHit] = []
-    @State private var similarTarget: ArtistHit?
-    @State private var resolvingSimilar = false
+    @State private var albumsLoading = true
+    @State private var heroArtwork: ArtistHeroArtwork?
     init(artist: ArtistHit, fixtureSongs: [Song]? = nil) {
         self.artist = artist
         self.fixtureSongs = fixtureSongs
         _songs = State(initialValue: fixtureSongs ?? [])
         _loading = State(initialValue: fixtureSongs == nil)
-    }
-    private var collaborators: [DetailCatalog.Collaborator] {
-        DetailCatalog.collaborators(songs: songs, excluding: artist.name)
+        _albumsLoading = State(initialValue: fixtureSongs == nil)
     }
     /// Alias line plus biography, only what the source carried.
     private var introText: String? {
@@ -188,18 +242,45 @@ struct ArtistView: View {
                 // Header paints immediately; songs stream in behind it.
                 ScrollView {
                     VStack(spacing: 16) {
-                        DetailHero(cover: artist.cover, title: artist.name,
-                                   subtitle: artist.detail, circular: true) {
-                            EmptyView()
+                        DetailHero(cover: heroArtwork?.imageURL ?? artist.cover,
+                                   title: artist.name,
+                                   artistStyle: true,
+                                   motionURL: heroArtwork?.videoURL) {
+                            // Reserve the actions row height so
+                            // songs arriving do not shove the
+                            // page down.
+                            Color.clear.frame(height: 80)
                         }
-                        ProgressView("加载歌曲")
+                        SodaLoadingState(text: "加载歌曲")
                     }
                     .padding(.bottom, 110)
                 }
+                .ignoresSafeArea(edges: .top)
+                .floatingDetailBar(isDark: sodaPalette.isDark)
             }
-            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "person", message: "这位歌手暂时没有可播放歌曲。").frame(maxHeight: .infinity) }
+            else if songs.isEmpty, let trailingSections {
+                // No playable songs loaded, but albums exist:
+                // show them instead of a dead-end empty page.
+                ScrollView {
+                    VStack(spacing: SodaSpacing.xxl) {
+                        DetailHero(cover: heroArtwork?.imageURL ?? artist.cover,
+                                   title: artist.name,
+                                   artistStyle: true,
+                                   motionURL: heroArtwork?.videoURL) {
+                            EmptyView()
+                        }
+                        if let latestAlbumCard { latestAlbumCard }
+                        trailingSections
+                    }
+                    .padding(.bottom, 110)
+                }
+                .ignoresSafeArea(edges: .top)
+                .floatingDetailBar(isDark: sodaPalette.isDark)
+            }
+            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "person", message: "这位歌手暂时没有可播放歌曲。").frame(maxHeight: .infinity).floatingDetailBar(isDark: sodaPalette.isDark) }
             else {
-                SongListView(title: artist.name, songs: songs, cover: artist.cover,
+                SongListView(title: artist.name, songs: songs,
+                             cover: heroArtwork?.imageURL ?? artist.cover,
                              subtitle: artist.detail, circular: true,
                              loadingMore: loading,
                              favourite: .init(
@@ -207,24 +288,25 @@ struct ArtistView: View {
                                 label: library.isFavouriteArtist(artist.id)
                                     ? "已收藏歌手" : "收藏歌手",
                                 toggle: { library.toggleFavouriteArtist(artist) }),
-                             featuredTitle: "热门歌曲",
-                             featuredSongs: Array(songs.prefix(5)),
-                             skipFeaturedInList: true,
+                             // Artist page order: portrait hero,
+                             // latest-album card, song ranking
+                             // (the full catalogue opens from
+                             // its header / closing row), then
+                             // albums and EP & singles.
+                             featuredTitle: "歌曲排行",
+                             featuredSongs: DetailCatalog.hotSingles(songs),
                              intro: introText,
-                             shareText: artist.name,
-                             trailing: trailingSections)
+                             sharePayload: .artist(artist, cover: heroArtwork?.imageURL ?? artist.cover),
+                             trailing: albumSections,
+                             featuredExpandsToAll: true,
+                             artistStyle: true,
+                             preFeatured: latestAlbumCard,
+                             heroMotionURL: heroArtwork?.videoURL,
+                             infoGenre: heroArtwork?.genre,
+                             infoBio: heroArtwork?.bio)
             }
         }
         .themeBackground()
-        .navigationTitle(artist.name)
-        .navigationDestination(isPresented: Binding(
-            get: { similarTarget != nil },
-            set: { if !$0 { similarTarget = nil } }
-        )) {
-            if let similarTarget {
-                ArtistView(artist: similarTarget)
-            }
-        }
         .task(id: artist.id) {
             guard fixtureSongs == nil else { return }
             loading = true
@@ -235,27 +317,110 @@ struct ArtistView: View {
             }
             loading = false
         }
+        .task(id: "hero-art-\(artist.id)") {
+            guard fixtureSongs == nil else { return }
+            heroArtwork = await AppleArtistArtwork
+                .fetch(artistName: artist.name)
+        }
         .task(id: "albums-\(artist.id)") {
             guard fixtureSongs == nil else { return }
-            let found = await SearchService.searchAlbums(artist.name)
-                .filter {
-                    $0.artist.lowercased().contains(artist.name.lowercased())
-                        || artist.name.lowercased().contains($0.artist.lowercased())
-                }
-            if !Task.isCancelled { albums = found }
+            albumsLoading = true
+            let results = await SearchService.searchAlbums(artist.name)
+            guard !Task.isCancelled else { return }
+            albums = DetailCatalog.dedupedAlbums(results.filter {
+                $0.artist.localizedCaseInsensitiveContains(artist.name)
+                    || artist.name.localizedCaseInsensitiveContains($0.artist)
+            })
+            albumsLoading = false
         }
     }
 
-    /// Album shelves + similar artists under the song list.
-    /// Album search empty means the shelves group out of the
-    /// loaded songs instead; both empty means no shelf at all.
-    private var trailingSections: AnyView? {
-        let shelfAlbums = albums.isEmpty
-            ? DetailCatalog.groupedAlbums(songs: songs) : albums
-        let full = shelfAlbums.filter { !DetailCatalog.isEPOrSingle($0) }
-        let ep = shelfAlbums.filter { DetailCatalog.isEPOrSingle($0) }
-        guard !full.isEmpty || !ep.isEmpty || !collaborators.isEmpty
+    /// Latest release as one wide glass card under the
+    /// hero: cover, date, title, track count, and a plus
+    /// that favourites the album. Only from real album
+    /// search results with a publish date — grouped
+    /// fallbacks have neither a date nor a full count.
+    private var latestAlbumCard: AnyView? {
+        guard let album = DetailCatalog.latestAlbum(albums)
         else { return nil }
+        let isFavourite = library.isFavouriteAlbum(album.id)
+        return AnyView(
+            HStack(spacing: 16) {
+                NavigationLink {
+                    AlbumView(album: album)
+                } label: {
+                    HStack(spacing: 16) {
+                        CoverImage(cover: album.cover)
+                            .frame(width: 92, height: 92)
+                            .clipped()
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: 12, style: .continuous))
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let date = DetailCatalog
+                                .releaseDateText(album) {
+                                Text(date)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(album.name)
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if let count = DetailCatalog
+                                .trackCount(detail: album.detail),
+                               count > 0 {
+                                Text("\(count) 首歌曲")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SodaPressButtonStyle())
+                Button {
+                    library.toggleFavouriteAlbum(album)
+                } label: {
+                    Image(systemName: isFavourite
+                          ? "checkmark" : "plus")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(Color.primary.opacity(0.08),
+                                    in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(SodaPressButtonStyle())
+                .accessibilityLabel(isFavourite
+                    ? "取消收藏专辑 \(album.name)"
+                    : "收藏专辑 \(album.name)")
+            }
+            .padding(14)
+            .background(.ultraThinMaterial,
+                        in: RoundedRectangle(cornerRadius: 26,
+                                             style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 26,
+                                      style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08),
+                              lineWidth: SodaElevation.hairline))
+            .padding(.horizontal, SodaLayout.inset)
+            .accessibilityElement(children: .contain)
+        )
+    }
+
+    /// Albums + EP & singles, shown under the ranking
+    /// singles. Album search settled empty means the shelves
+    /// group out of the loaded songs instead; while the
+    /// search is still running nothing shows, so a grouped
+    /// guess never swaps out under the reader.
+    private var albumSections: AnyView? {
+        let shelfAlbums: [AlbumHit] = albums.isEmpty && !albumsLoading
+            ? DetailCatalog.groupedAlbums(songs: songs) : albums
+        let full: [AlbumHit] = shelfAlbums.filter { !DetailCatalog.isEPOrSingle($0) }
+        let ep: [AlbumHit] = shelfAlbums.filter { DetailCatalog.isEPOrSingle($0) }
+        guard !full.isEmpty || !ep.isEmpty else { return nil }
         return AnyView(
             VStack(alignment: .leading, spacing: SodaSpacing.xxl) {
                 if !full.isEmpty {
@@ -270,26 +435,15 @@ struct ArtistView: View {
                         ForEach(ep) { album in albumCard(album) }
                     }
                 }
-                if !collaborators.isEmpty {
-                    DetailCardShelf(title: "相似歌手",
-                                    subtitle: "和 \(artist.name) 一起出现过的歌手") {
-                        ForEach(collaborators) { person in
-                            Button {
-                                openSimilar(person.name)
-                            } label: {
-                                DetailCoverCard(cover: person.cover,
-                                                title: person.name,
-                                                subtitle: "歌手",
-                                                circular: true)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(resolvingSimilar)
-                        }
-                    }
-                }
             }
             .padding(.bottom, SodaSpacing.lg)
         )
+    }
+
+    /// Empty-songs page: album shelves on their own.
+    private var trailingSections: AnyView? {
+        guard let albumSections else { return nil }
+        return albumSections
     }
 
     @ViewBuilder
@@ -307,7 +461,7 @@ struct ArtistView: View {
                 DetailCoverCard(cover: album.cover, title: album.name,
                                 subtitle: album.detail)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SodaPressButtonStyle())
         } else {
             NavigationLink {
                 AlbumView(album: album)
@@ -315,19 +469,10 @@ struct ArtistView: View {
                 DetailCoverCard(cover: album.cover, title: album.name,
                                 subtitle: album.detail)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SodaPressButtonStyle())
         }
     }
 
-    private func openSimilar(_ name: String) {
-        guard !resolvingSimilar else { return }
-        resolvingSimilar = true
-        Task {
-            let hit = await SearchService.resolveArtist(name)
-            resolvingSimilar = false
-            if let hit { similarTarget = hit }
-        }
-    }
 }
 
 struct AlbumView: View {
@@ -343,6 +488,7 @@ struct AlbumView: View {
     @State private var metaType: String?
     @State private var artistTarget: ArtistHit?
     @State private var resolvingArtist = false
+    @State private var artistTask: Task<Void, Never>?
     init(album: AlbumHit, fixtureSongs: [Song]? = nil) {
         self.album = album
         self.fixtureSongs = fixtureSongs
@@ -353,11 +499,15 @@ struct AlbumView: View {
         Group {
             if loading {
                 ScrollView { VStack(spacing: SodaSpacing.lg) {
-                    DetailHero(cover: album.cover, title: album.name, subtitle: album.artist, metadata: album.detail) { EmptyView() }
+                    DetailHero(cover: album.cover, title: album.name, subtitle: album.artist, metadata: album.detail) {
+                        Color.clear.frame(height: 56)
+                    }
                     SodaLoadingState(text: "加载专辑歌曲")
                 }.padding(.bottom, 110) }
+                .ignoresSafeArea(edges: .top)
+                .floatingDetailBar(isDark: sodaPalette.isDark)
             }
-            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "square.stack", message: "这张专辑暂时没有可播放歌曲。").frame(maxHeight: .infinity) }
+            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "square.stack", message: "这张专辑暂时没有可播放歌曲。").frame(maxHeight: .infinity).floatingDetailBar(isDark: sodaPalette.isDark) }
             else {
                 SongListView(title: album.name, songs: songs, cover: album.cover,
                              subtitle: album.artist, albumStyle: true,
@@ -366,9 +516,7 @@ struct AlbumView: View {
                                 label: library.isFavouriteAlbum(album.id)
                                     ? "已收藏专辑" : "收藏专辑",
                                 toggle: { library.toggleFavouriteAlbum(album) }),
-                             shareText: album.artist.isEmpty
-                                ? album.name
-                                : "\(album.name) · \(album.artist)",
+                             sharePayload: .album(album),
                              metadataLine: metadataLine,
                              onSubtitleTap: album.artist.isEmpty
                                 ? nil : { openArtist() },
@@ -376,7 +524,6 @@ struct AlbumView: View {
             }
         }
         .themeBackground()
-        .navigationTitle(album.name)
         .navigationDestination(isPresented: Binding(
             get: { artistTarget != nil },
             set: { if !$0 { artistTarget = nil } }
@@ -385,22 +532,33 @@ struct AlbumView: View {
                 ArtistView(artist: artistTarget)
             }
         }
-        .task {
+        .task(id: "album-content-\(album.id)") {
             guard fixtureSongs == nil else { return }
-            songs = await SearchService.albumSongs(album.id); loading = false
+            let loadedSongs = await SearchService.albumSongs(album.id)
+            guard !Task.isCancelled else { return }
+            songs = loadedSongs
+            loading = false
             if album.publishTime == nil || album.type == nil {
                 let meta = await SearchService.albumMeta(album.id)
-                if !Task.isCancelled {
-                    metaPublishTime = meta.publishTime
-                    metaType = meta.type
-                }
+                guard !Task.isCancelled else { return }
+                metaPublishTime = meta.publishTime
+                metaType = meta.type
             }
         }
         .task(id: "related-\(album.id)") {
             guard fixtureSongs == nil, !album.artist.isEmpty else { return }
-            let found = await SearchService.searchAlbums(album.artist)
-                .filter { $0.id != album.id && $0.name != album.name }
-            if !Task.isCancelled { related = Array(found.prefix(12)) }
+            let results = await SearchService.searchAlbums(album.artist)
+            guard !Task.isCancelled else { return }
+            let found = DetailCatalog.dedupedAlbums(results.filter {
+                $0.id != album.id
+                    && $0.name.lowercased() != album.name.lowercased()
+            })
+            related = Array(found.prefix(12))
+        }
+        .onDisappear {
+            artistTask?.cancel()
+            artistTask = nil
+            resolvingArtist = false
         }
     }
 
@@ -431,8 +589,10 @@ struct AlbumView: View {
     private func openArtist() {
         guard !resolvingArtist, !album.artist.isEmpty else { return }
         resolvingArtist = true
-        Task {
+        artistTask?.cancel()
+        artistTask = Task {
             let hit = await SearchService.resolveArtist(album.artist)
+            guard !Task.isCancelled else { return }
             resolvingArtist = false
             if let hit { artistTarget = hit }
         }
@@ -453,7 +613,7 @@ struct AlbumView: View {
                                         title: relatedAlbum.name,
                                         subtitle: relatedAlbum.detail)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SodaPressButtonStyle())
                 }
             }
             .padding(.bottom, SodaSpacing.lg)
@@ -515,11 +675,15 @@ struct PlaylistHitView: View {
         Group {
             if loading {
                 ScrollView { VStack(spacing: SodaSpacing.lg) {
-                    DetailHero(cover: hit.cover, title: hit.name, subtitle: hit.detail) { EmptyView() }
+                    DetailHero(cover: hit.cover, title: hit.name, subtitle: subtitleText) {
+                        Color.clear.frame(height: 56)
+                    }
                     SodaLoadingState(text: "加载歌单歌曲")
                 }.padding(.bottom, 110) }
+                .ignoresSafeArea(edges: .top)
+                .floatingDetailBar(isDark: sodaPalette.isDark)
             }
-            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "music.note.list", message: "这个歌单暂时没有可播放歌曲。").frame(maxHeight: .infinity) }
+            else if songs.isEmpty { SodaEmptyState(title: "暂无歌曲", icon: "music.note.list", message: "这个歌单暂时没有可播放歌曲。").frame(maxHeight: .infinity).floatingDetailBar(isDark: sodaPalette.isDark) }
             else {
                 SongListView(title: hit.name, songs: songs, cover: hit.cover,
                              subtitle: subtitleText,
@@ -528,24 +692,15 @@ struct PlaylistHitView: View {
                                 label: saved ? "已收藏到我的歌单" : "收藏到我的歌单",
                                 toggle: { collect() }),
                              intro: descriptionText,
-                             shareText: creatorText.map {
-                                "\(hit.name) · \($0)"
-                             } ?? hit.name,
+                             sharePayload: .playlist(hit),
                              trailing: relatedSection)
-                    .safeAreaInset(edge: .bottom) {
-                        SodaButton(title: saved ? "已收藏到我的歌单" : "收藏到我的歌单",
-                                   icon: saved ? "checkmark" : "plus",
-                                   kind: saved ? .ghost : .primary) {
-                            collect()
-                        }
-                        .disabled(saved)
-                        .padding(.horizontal, SodaLayout.inset).padding(.vertical, SodaSpacing.sm)
-                        .background(.ultraThinMaterial)
-                    }
+                    // Collect lives in the hero actions (and
+                    // the toolbar menu); a second full-width
+                    // bar pinned over the mini player duplicated
+                    // it and covered the last rows.
             }
         }
         .themeBackground()
-        .navigationTitle(hit.name)
         .task {
             guard fixtureSongs == nil else { return }
             loaded = try? await SearchService.neteasePlaylist(hit.id)
@@ -573,7 +728,7 @@ struct PlaylistHitView: View {
                                         title: playlist.name,
                                         subtitle: playlist.detail)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SodaPressButtonStyle())
                 }
             }
             .padding(.bottom, SodaSpacing.lg)
@@ -716,7 +871,7 @@ struct ReportView: View {
                     .overlay(Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.5))
                     .shadow(color: sodaColor.opacity(0.3), radius: 14, y: 6)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SodaPressButtonStyle())
         } else {
             HStack(spacing: 8) {
                 ProgressView()
@@ -933,7 +1088,7 @@ struct ReportView: View {
                         .padding(.vertical, 10)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(SodaPressButtonStyle())
                     if index < library.topSongs.count - 1 {
                         Divider().padding(.leading, 92)
                     }
@@ -1202,7 +1357,7 @@ struct StorageSpaceView: View {
                             .font(.subheadline).monospacedDigit().foregroundStyle(.secondary)
                         if category.key != "appdata" {
                             Button("清除") { pendingClear = category.key }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SodaPressButtonStyle())
                                 .font(.subheadline)
                                 .foregroundStyle(.red)
                                 .disabled(clearing || (sizes[category.key] ?? 0) == 0)

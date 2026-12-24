@@ -679,7 +679,9 @@ struct SodaHomeDynamicStrip: View {
     private func statChip(title: String, value: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.headline).monospacedDigit().lineLimit(1)
+                .lineLimit(1).minimumScaleFactor(0.8)
+            Text(value).font(.headline).monospacedDigit()
+                .lineLimit(1).minimumScaleFactor(0.72)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -747,12 +749,14 @@ struct SodaRulePlaylistsSection: View {
                 store.save(saved)
                 creating = false
             }
+            .sodaBottomSheet(.large)
         }
         .sheet(item: $editing) { rule in
             SodaSmartRuleEditor(rule: rule) { saved in
                 store.save(saved)
                 editing = nil
             }
+            .sodaBottomSheet(.large)
         }
     }
 }
@@ -822,6 +826,7 @@ struct SodaCustomMoodDetailView: View {
     @State private var loading = false
     @State private var failed = false
     @State private var batch = 0
+    @State private var loadTask: Task<Void, Never>?
 
     var body: some View {
         ScrollView {
@@ -858,6 +863,11 @@ struct SodaCustomMoodDetailView: View {
             }
         }
         .onAppear { if items.isEmpty { load() } }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
+            loading = false
+        }
     }
 
     private func applyFeedback() {
@@ -868,7 +878,8 @@ struct SodaCustomMoodDetailView: View {
         guard !loading else { return }
         loading = true
         failed = false
-        Task { @MainActor in
+        loadTask?.cancel()
+        loadTask = Task { @MainActor in
             let all = SodaLibraryLogic.allSongs(
                 liked: library.liked, recent: library.recent,
                 downloads: library.downloads, playlists: library.playlists,
@@ -878,6 +889,7 @@ struct SodaCustomMoodDetailView: View {
             }
             let page = await SearchService.searchPage(mood.keyword,
                                                       page: batch % 4)
+            guard !Task.isCancelled else { return }
             collected += page.songs.map {
                 RoamItem(song: $0, reason: "按「\(mood.keyword)」找到")
             }

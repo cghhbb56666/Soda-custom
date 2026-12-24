@@ -29,7 +29,7 @@ Status key: done = implemented in code; blocked = objective limit with honest in
 Five tabs search/roam/Soda/library/mine done both platforms; Soda home dynamic strip added on iOS; roam cleaned; library and mine done; Mini global.
 
 ## 6.0
-Cover Flow queue + library modes done; smart category and remembered category/position added both platforms. Artist/album/playlist detail, player, six distinct lyric layouts, Mini done both platforms. Windows sidebar/shortcuts and Android back behavior done.
+Artist/album/playlist detail, player, six distinct lyric layouts, Mini done both platforms. Windows sidebar/shortcuts and Android back behavior done.
 
 ## Verification
 - Flutter 3.35.4 analyze: no issues. Non-golden tests: 187 passed (15 new). Golden skipped (CI font difference, pre-existing).

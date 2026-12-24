@@ -19,6 +19,7 @@ struct SodaAudioLabView: View {
     @State private var message: String?
     @State private var shareURL: URL?
     @State private var fileFacts: [String: String] = [:]
+    @State private var fileFactsTask: Task<Void, Never>?
     @State private var showVisualizer = false
 
     private let bandLabels = ["60Hz", "230Hz", "910Hz", "3.6kHz", "14kHz"]
@@ -50,10 +51,15 @@ struct SodaAudioLabView: View {
             loadFileFacts()
         }
         .onChange(of: player.current?.id) { _ in loadFileFacts() }
+        .onDisappear {
+            fileFactsTask?.cancel()
+            fileFactsTask = nil
+        }
         .fullScreenCover(isPresented: $showVisualizer) {
             SodaVisualizerView()
                 .environmentObject(player)
                 .environmentObject(library)
+                .sodaDragDismiss()
         }
         .sheet(isPresented: Binding(get: { shareURL != nil },
                                      set: { if !$0 { shareURL = nil } })) {
@@ -139,6 +145,8 @@ struct SodaAudioLabView: View {
     }
 
     private func loadFileFacts() {
+        fileFactsTask?.cancel()
+        fileFactsTask = nil
         fileFacts = [:]
         guard let url = localFileURL, let song = player.current else { return }
         let ext = url.pathExtension.lowercased()
@@ -149,14 +157,15 @@ struct SodaAudioLabView: View {
             facts["bitrate"] = "约 \(Int(kbps.rounded())) kbps（按文件大小估算）"
         }
         fileFacts = facts
-        Task { @MainActor in
+        fileFactsTask = Task { @MainActor in
             let asset = AVURLAsset(url: url)
             guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
                   let descriptions = try? await track.load(.formatDescriptions),
                   let description = descriptions.first,
                   let basic = CMAudioFormatDescriptionGetStreamBasicDescription(description)?.pointee
             else { return }
-            var updated = fileFacts
+            guard !Task.isCancelled, player.current?.id == song.id else { return }
+            var updated = facts
             if basic.mSampleRate > 0 {
                 updated["sampleRate"] = "\(Int(basic.mSampleRate)) Hz"
             }
@@ -166,7 +175,9 @@ struct SodaAudioLabView: View {
             if basic.mBitsPerChannel > 0 {
                 updated["bits"] = "\(basic.mBitsPerChannel) bit"
             }
+            guard !Task.isCancelled, player.current?.id == song.id else { return }
             fileFacts = updated
+            fileFactsTask = nil
         }
     }
 
@@ -444,6 +455,7 @@ struct SodaSmartLibraryView: View {
         .sheet(item: $correcting) { song in
             SodaCorrectionEditor(song: song)
                 .environmentObject(library)
+                .sodaBottomSheet(.medium)
         }
         .sheet(isPresented: $showPlaylistPicker) {
             NavigationStack {
@@ -851,10 +863,19 @@ struct SodaBackupView: View {
                         previewCard(preview)
                         SodaButton(title: "合并恢复（推荐）", icon: "arrow.triangle.merge",
                                    kind: .primary) { apply(strategy: .merge) }
+                            .disabled(preview.checksumPresent && !preview.checksumValid)
                         SodaButton(title: "以备份为准", icon: "exclamationmark.triangle",
                                    kind: .destructive) { confirmReplace = true }
-                        Text("合并：新增和补齐，不覆盖现有收藏。 以备份为准：我喜欢和歌单换成备份里的，听歌记录仍合并保留。")
-                            .font(.caption).foregroundStyle(.tertiary)
+                            .disabled(preview.checksumPresent && !preview.checksumValid)
+                        if preview.checksumPresent && !preview.checksumValid {
+                            Label("校验失败，已禁止恢复。请重新导出或选择其他备份文件。",
+                                  systemImage: "lock.shield")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        } else {
+                            Text("合并：新增和补齐，不覆盖现有收藏。 以备份为准：我喜欢和歌单换成备份里的，听歌记录仍合并保留。")
+                                .font(.caption).foregroundStyle(.tertiary)
+                        }
                     }
                 }
                 if let message {

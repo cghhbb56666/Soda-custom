@@ -11,7 +11,7 @@
 [English](README.en.md) · [官网](https://lauranthao.github.io/Soda/) · [下载最新版](https://github.com/lauranthao/Soda/releases) · [功能](#功能) · [安装](#安装)
 
 ![iOS 16+](https://img.shields.io/badge/iOS-16.0%2B-black)
-![Version](https://img.shields.io/badge/version-0.1.0%20build%20142-22b8cf)
+![Version](https://img.shields.io/badge/version-0.1.1%20build%20175-22b8cf)
 ![License](https://img.shields.io/badge/license-AGPL--3.0-blue)
 
 </div>
@@ -97,7 +97,6 @@ Cruel Summer，六种歌词排版。
 - **动态封面**：锁屏与灵动岛显示封面和进度，支持动态封面。
 - **十二套主题**：每套都有浅色和深色，跟随系统或固定明暗；还可以自定义强调色与背景色，选好立刻生效。
 - **车载模式**：大封面、大按钮、当前歌词，横竖屏自适应。
-- **Cover Flow**：播放页菜单进入，3D 透视封面流带倒影与动态背景，滑动、惯性吸附与当前播放实时同步，三端一致。
 - **睡眠定时**：十五分钟、三十分钟、一小时，或播完当前歌曲后停止。
 - **耳机与锁屏控制**：播放/暂停、上一首/下一首、收藏，在锁屏、控制中心与耳机上均可操作。
 
@@ -147,7 +146,7 @@ Soda 同时提供安卓版与 Windows 版，与 iOS 版同功能、同界面、�
 
 | 平台 | 安装包 | 安装 |
 | --- | --- | --- |
-| iOS | `Soda-0.1.0-build142.ipa` | TrollStore 直接安装，或自签工具签名后安装 |
+| iOS | `Soda-0.1.1-build175.ipa` | TrollStore 直接安装，或自签工具签名后安装 |
 | 安卓 | `Soda-android.apk` | 下载后直接安装 APK |
 | Windows | `Soda-windows.zip` | 解压后运行里面的程序 |
 

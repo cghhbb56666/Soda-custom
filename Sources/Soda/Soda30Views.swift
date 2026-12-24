@@ -102,6 +102,9 @@ struct SodaDiscoveryView: View {
     @State private var failed = false
     @State private var fromCache = false
     @State private var batch = 0
+    @State private var loadGeneration = 0
+    @State private var discoveryTask: Task<Void, Never>?
+    @State private var selectionTask: Task<Void, Never>?
     private let exploreStyles = ["流行", "摇滚", "民谣", "电子", "爵士", "轻音乐"]
 
     private var hasHistory: Bool {
@@ -193,7 +196,11 @@ struct SodaDiscoveryView: View {
         }
         .refreshable {
             batch += 1
-            await loadAndWait()
+            loadGeneration += 1
+            let generation = loadGeneration
+            discoveryTask?.cancel()
+            loading = false
+            await loadAndWait(generation: generation)
         }
         .onAppear {
             if roamItems.isEmpty && dailyItems.isEmpty {
@@ -210,6 +217,14 @@ struct SodaDiscoveryView: View {
                 }
                 load()
             }
+        }
+        .onDisappear {
+            loadGeneration += 1
+            discoveryTask?.cancel()
+            discoveryTask = nil
+            selectionTask?.cancel()
+            selectionTask = nil
+            loading = false
         }
     }
 
@@ -290,25 +305,42 @@ struct SodaDiscoveryView: View {
     }
 
     private func load() {
-        Task { await loadAndWait() }
+        guard !loading else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        discoveryTask?.cancel()
+        discoveryTask = Task { @MainActor in
+            await loadAndWait(generation: generation)
+        }
     }
 
     @MainActor
-    private func loadAndWait() async {
+    private func loadAndWait(generation: Int) async {
         guard !loading else { return }
         loading = true
         failed = false
+        defer {
+            if generation == loadGeneration {
+                loading = false
+                discoveryTask = nil
+            }
+        }
         if hasHistory {
             let result = await RoamService.recommend(
                 stats: library.stats, liked: library.liked,
                 recent: library.recent, downloads: library.downloads,
                 batch: batch)
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             if !result.items.isEmpty { roamItems = result.items }
         }
         await loadDaily()
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         await loadSimilar()
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         await loadNew()
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         await loadAlbumExplore()
+        guard !Task.isCancelled, generation == loadGeneration else { return }
         applyFeedback()
         // Rank every discovery list with the 4.0 profile
             // scorer (event weights + feedback + queue exclusion
@@ -334,11 +366,11 @@ struct SodaDiscoveryView: View {
                                     now: Date())
             fromCache = false
         }
-        loading = false
     }
 
     private func loadNew() async {
         let page = await SearchService.searchPage("新歌", page: batch % 4)
+        guard !Task.isCancelled else { return }
         let known = Set(library.stats.map(\.song.id))
         let songs = Soda30Logic.deduped(page.songs)
             .filter { !known.contains($0.id) }
@@ -358,6 +390,7 @@ struct SodaDiscoveryView: View {
             return
         }
         let page = await SearchService.searchPage(album, page: 0)
+        guard !Task.isCancelled else { return }
         let known = Set(library.stats.map(\.song.id))
         let songs = Soda30Logic.deduped(page.songs)
             .filter { !known.contains($0.id) }
@@ -368,14 +401,17 @@ struct SodaDiscoveryView: View {
 
     private func loadStyle(_ style: String) {
         selectedStyle = style
-        Task { @MainActor in
+        selectionTask?.cancel()
+        selectionTask = Task { @MainActor in
             let page = await SearchService.searchPage(style + " 新歌",
                                                       page: batch % 4)
+            guard !Task.isCancelled, selectedStyle == style else { return }
             let songs = Soda30Logic.deduped(page.songs)
             styleItems = SodaRecommender.ranked(
                 songs.map { RoamItem(song: $0, reason: "\(style)风格探索") },
                 library: library, limit: 30, artistCap: 2)
             applyFeedback()
+            selectionTask = nil
         }
     }
 
@@ -391,6 +427,7 @@ struct SodaDiscoveryView: View {
             }
         } else {
             let page = await SearchService.searchPage("热门歌曲", page: 0)
+            guard !Task.isCancelled else { return }
             dailyItems = Soda30Logic.deduped(page.songs).prefix(20).map {
                 RoamItem(song: $0, reason: "今日热门搜索")
             }
@@ -409,6 +446,7 @@ struct SodaDiscoveryView: View {
         }
         let artist = Soda30Logic.primaryArtist(current.artist)
         let page = await SearchService.searchPage(artist, page: 0)
+        guard !Task.isCancelled else { return }
         let songs = Soda30Logic.deduped(page.songs)
             .filter { $0.id != current.id }
         similarItems = songs.prefix(20).map {
@@ -418,8 +456,10 @@ struct SodaDiscoveryView: View {
 
     private func loadArtist(_ artist: String) {
         selectedArtist = artist
-        Task { @MainActor in
+        selectionTask?.cancel()
+        selectionTask = Task { @MainActor in
             let page = await SearchService.searchPage(artist, page: batch % 4)
+            guard !Task.isCancelled, selectedArtist == artist else { return }
             let songs = Soda30Logic.deduped(page.songs).filter {
                 Soda30Logic.normalize($0.artist)
                     .contains(Soda30Logic.normalize(artist))
@@ -428,6 +468,7 @@ struct SodaDiscoveryView: View {
                 songs.map { RoamItem(song: $0, reason: "你常听 \(artist)") },
                 library: library, limit: 30, artistCap: 30)
             applyFeedback()
+            selectionTask = nil
         }
     }
 }
@@ -461,6 +502,8 @@ struct SodaRadioView: View {
     @State private var loading = false
     @State private var batch = 0
     @State private var message: String?
+    @State private var stationTask: Task<Void, Never>?
+    @State private var stationGeneration = 0
 
     private let styles = ["流行", "摇滚", "民谣", "电子", "爵士", "古典", "说唱", "轻音乐"]
 
@@ -503,6 +546,7 @@ struct SodaRadioView: View {
         }
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
+                .sodaClearPresentationBackground()
                 .environmentObject(player)
                 .environmentObject(library)
                 .modifier(PlayerPresentationBackground())
@@ -690,14 +734,27 @@ struct SodaRadioView: View {
     private func start(name: String, kind: StationKind,
                        candidates: @escaping () async -> [Song]) {
         guard !loading else { return }
+        stationGeneration += 1
+        let generation = stationGeneration
+        stationTask?.cancel()
         loading = true
         message = nil
-        Task { @MainActor in
+        stationTask = Task { @MainActor in
+            defer {
+                if generation == stationGeneration {
+                    loading = false
+                    stationTask = nil
+                }
+            }
+            let fetched = await candidates()
+            guard !Task.isCancelled, generation == stationGeneration else { return }
             let songs = SodaRecommender.rankedSongs(
                 feedbackStore.feedback.filterSongs(
-                    Soda30Logic.deduped(await candidates()), now: Date()),
+                    Soda30Logic.deduped(fetched), now: Date()),
                 library: library, artistCap: kind.artistCap)
+            guard !Task.isCancelled, generation == stationGeneration else { return }
             loading = false
+            stationTask = nil
             guard let first = songs.first else {
                 message = "这个电台暂时没找着歌，先播几首再来。"
                 return
@@ -720,14 +777,27 @@ struct SodaRadioView: View {
     private func regenerate() {
         guard let name = stationName, !loading else { return }
         batch += 1
+        stationGeneration += 1
+        let generation = stationGeneration
+        let kind = stationKind
+        stationTask?.cancel()
         loading = true
-        Task { @MainActor in
+        stationTask = Task { @MainActor in
+            defer {
+                if generation == stationGeneration {
+                    loading = false
+                    stationTask = nil
+                }
+            }
+            let fetched = await candidates(for: kind)
+            guard !Task.isCancelled, generation == stationGeneration else { return }
             let songs = SodaRecommender.rankedSongs(
                 feedbackStore.feedback.filterSongs(
-                    Soda30Logic.deduped(
-                        await candidates(for: stationKind)), now: Date()),
-                library: library, artistCap: stationKind.artistCap)
+                    Soda30Logic.deduped(fetched), now: Date()),
+                library: library, artistCap: kind.artistCap)
+            guard !Task.isCancelled, generation == stationGeneration else { return }
             loading = false
+            stationTask = nil
             guard let first = songs.first else {
                 message = "没找着新歌，电台继续播现在的。"
                 return
@@ -742,6 +812,10 @@ struct SodaRadioView: View {
     }
 
     private func exitStation() {
+        stationGeneration += 1
+        stationTask?.cancel()
+        stationTask = nil
+        loading = false
         stationName = nil
         if let savedCurrent {
             player.play(savedCurrent, in: savedQueue.isEmpty ? [savedCurrent] : savedQueue)
@@ -762,23 +836,52 @@ struct SodaRadioView: View {
                 currentIndex: index, queueCount: player.queue.count)
         else { return }
         loading = true
-        Task { @MainActor in
+        stationGeneration += 1
+        let generation = stationGeneration
+        let currentID = current.id
+        let kind = stationKind
+        stationTask?.cancel()
+        stationTask = Task { @MainActor in
+            defer {
+                if generation == stationGeneration {
+                    loading = false
+                    stationTask = nil
+                }
+            }
             batch += 1
+            let fetched = await candidates(for: kind)
+            guard !Task.isCancelled, generation == stationGeneration,
+                  stationName != nil else { return }
+            guard player.current?.id == currentID else {
+                loading = false
+                stationTask = nil
+                refillIfNeeded(force: true)
+                return
+            }
             let songs = SodaRecommender.rankedSongs(
                 feedbackStore.feedback.filterSongs(
-                    Soda30Logic.deduped(
-                        await candidates(for: stationKind)), now: Date()),
+                    Soda30Logic.deduped(fetched), now: Date()),
                 library: library,
                 queueIDs: Set(player.queue.map(\.id)),
-                artistCap: stationKind.artistCap)
+                artistCap: kind.artistCap)
+            guard !Task.isCancelled, generation == stationGeneration else { return }
+            guard player.current?.id == currentID else {
+                loading = false
+                stationTask = nil
+                refillIfNeeded(force: true)
+                return
+            }
+            guard let updatedIndex = player.queue.firstIndex(where: { $0.id == currentID })
+            else { return }
             // Keep a finite window: drop already-played songs
             // before the current one, then top up.
-            let played = Array(player.queue.prefix(index))
-            let remaining = Array(player.queue.dropFirst(index))
+            let played = Array(player.queue.prefix(updatedIndex))
+            let remaining = Array(player.queue.dropFirst(updatedIndex))
             let topped = SodaRadioLogic.refill(queue: remaining, candidates: songs)
             player.setQueue(Array(played.suffix(5)) + topped,
                             source: "radio")
             loading = false
+            stationTask = nil
         }
     }
 
@@ -839,7 +942,9 @@ struct SodaRadioView: View {
             downloads: library.downloads, playlists: library.playlists,
             stats: library.stats))
         for term in mood.searchTerms {
+            guard !Task.isCancelled else { break }
             let page = await SearchService.searchPage(term, page: batch % 4)
+            guard !Task.isCancelled else { break }
             songs += page.songs
         }
         return Soda30Logic.deduped(songs)
@@ -1025,6 +1130,8 @@ struct SodaMoodDetailView: View {
     @State private var failed = false
     @State private var batch = 0
     @State private var switched: SodaMood?
+    @State private var loadGeneration = 0
+    @State private var loadTask: Task<Void, Never>?
 
     private var activeMood: SodaMood { return switched ?? mood }
 
@@ -1085,6 +1192,12 @@ struct SodaMoodDetailView: View {
             }
         }
         .onAppear { if items.isEmpty { load() } }
+        .onDisappear {
+            loadGeneration += 1
+            loadTask?.cancel()
+            loadTask = nil
+            loading = false
+        }
     }
 
     private func applyFeedback() {
@@ -1092,11 +1205,21 @@ struct SodaMoodDetailView: View {
     }
 
     private func load() {
-        guard !loading else { return }
+        // A newly selected mood supersedes the previous request;
+        // never let the earlier mood overwrite the visible page.
+        loadGeneration += 1
+        let generation = loadGeneration
+        let current = activeMood
+        loadTask?.cancel()
         loading = true
         failed = false
-        let current = activeMood
-        Task { @MainActor in
+        loadTask = Task { @MainActor in
+            defer {
+                if generation == loadGeneration {
+                    loading = false
+                    loadTask = nil
+                }
+            }
             let all = SodaLibraryLogic.allSongs(
                 liked: library.liked, recent: library.recent,
                 downloads: library.downloads, playlists: library.playlists,
@@ -1106,10 +1229,12 @@ struct SodaMoodDetailView: View {
             }
             for term in current.searchTerms {
                 let page = await SearchService.searchPage(term, page: batch % 4)
+                guard !Task.isCancelled, generation == loadGeneration else { return }
                 collected += page.songs.map {
                     RoamItem(song: $0, reason: "按「\(current.title)」找到")
                 }
             }
+            guard !Task.isCancelled, generation == loadGeneration else { return }
             var seen = Set<String>()
             let unique = collected.filter { seen.insert($0.song.id).inserted }
             items = SodaRecommender.ranked(
@@ -1118,7 +1243,6 @@ struct SodaMoodDetailView: View {
                 limit: 50, artistCap: 3)
             applyFeedback()
             failed = items.isEmpty
-            loading = false
         }
     }
 }

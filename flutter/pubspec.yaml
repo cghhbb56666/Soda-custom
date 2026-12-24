@@ -1,7 +1,7 @@
 name: soda
 description: Soda - a clean music player for Android and Windows.
 publish_to: 'none'
-version: 0.1.0+153
+version: 0.1.1+175
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -20,6 +20,7 @@ dependencies:
   share_plus: ^10.1.4
   shared_preferences: ^2.3.2
   path_provider: ^2.1.4
+  video_player: ^2.10.0
 
 dev_dependencies:
   flutter_test:

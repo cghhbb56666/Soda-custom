@@ -158,7 +158,14 @@ class _SodaSurfaceState extends State<SodaSurface> {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final lift = widget.hoverLift && _hovering;
     final radius = BorderRadius.circular(widget.radius);
-    Widget surface = Container(
+    // One animated container carries fill, border, shadow and
+    // the hover lift together, so a state change (hover,
+    // accented on/off, theme switch) eases as a single surface
+    // instead of the shadow snapping while the card glides.
+    Widget surface = AnimatedContainer(
+      duration: SodaMotion.of(context, SodaMotion.fast),
+      curve: SodaMotion.enter,
+      transform: Matrix4.translationValues(0, lift ? -2 : 0, 0),
       padding: widget.padding,
       decoration: BoxDecoration(
         borderRadius: radius,
@@ -167,43 +174,70 @@ class _SodaSurfaceState extends State<SodaSurface> {
           end: Alignment.bottomRight,
           colors: widget.accented
               ? [
-                  context.sodaAccent.withValues(alpha: dark ? 0.22 : 0.13),
-                  context.sodaAccent.withValues(alpha: dark ? 0.10 : 0.05),
+                  context.sodaAccent.withValues(alpha: dark ? 0.24 : 0.14),
+                  context.sodaAccent.withValues(alpha: dark ? 0.11 : 0.05),
                 ]
               : dark
                   ? [
-                      Colors.white.withValues(alpha: 0.10),
-                      Colors.white.withValues(alpha: 0.04),
+                      Colors.white.withValues(alpha: 0.11),
+                      Colors.white.withValues(alpha: 0.045),
                     ]
                   : [
-                      Colors.white.withValues(alpha: 0.78),
-                      Colors.white.withValues(alpha: 0.46),
+                      Colors.white.withValues(alpha: 0.82),
+                      Colors.white.withValues(alpha: 0.50),
                     ],
         ),
         border: Border.all(
           color: widget.accented
-              ? context.sodaAccent.withValues(alpha: 0.22)
+              ? context.sodaAccent.withValues(alpha: 0.24)
               : dark
-                  ? Colors.white.withValues(alpha: 0.12)
-                  : Colors.black.withValues(alpha: 0.06),
+                  ? Colors.white.withValues(alpha: 0.13)
+                  : Colors.black.withValues(alpha: 0.065),
           width: 0.5,
         ),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: dark ? 0.32 : 0.08),
-            blurRadius: lift ? 26 : 16,
-            offset: Offset(0, lift ? 12 : 6),
-          ),
-        ],
+        // Two shadows: a tight contact shadow that grounds the
+        // card and a wide ambient one that lifts it off the
+        // page. Hover deepens both, matching the 2pt rise.
+        // Blurred chrome carries its shadow outside the clip
+        // below instead, or the clip would cut it off.
+        boxShadow: widget.blur
+            ? null
+            : [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.28 : 0.06),
+                  blurRadius: lift ? 10 : 6,
+                  offset: Offset(0, lift ? 4 : 2),
+                ),
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: dark ? 0.34 : 0.09),
+                  blurRadius: lift ? 30 : 20,
+                  offset: Offset(0, lift ? 14 : 8),
+                ),
+              ],
       ),
       child: widget.child,
     );
     if (widget.blur) {
-      surface = ClipRRect(
-        borderRadius: radius,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-          child: surface,
+      surface = Container(
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          boxShadow: widget.radius > 0
+              ? [
+                  BoxShadow(
+                    color:
+                        Colors.black.withValues(alpha: dark ? 0.30 : 0.08),
+                    blurRadius: 24,
+                    offset: const Offset(0, 10),
+                  ),
+                ]
+              : null,
+        ),
+        child: ClipRRect(
+          borderRadius: radius,
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+            child: surface,
+          ),
         ),
       );
     }
@@ -211,12 +245,7 @@ class _SodaSurfaceState extends State<SodaSurface> {
       surface = MouseRegion(
         onEnter: (_) => setState(() => _hovering = true),
         onExit: (_) => setState(() => _hovering = false),
-        child: AnimatedContainer(
-          duration: SodaMotion.of(context, SodaMotion.fast),
-          curve: SodaMotion.enter,
-          transform: Matrix4.translationValues(0, lift ? -2 : 0, 0),
-          child: surface,
-        ),
+        child: surface,
       );
     }
     // Isolate repaints: hovering one card must not repaint the page.
@@ -300,13 +329,22 @@ class _SodaPressableState extends State<SodaPressable> {
               duration: SodaMotion.of(context, SodaMotion.press),
               curve: SodaMotion.enter,
               child: AnimatedContainer(
-                duration: SodaMotion.of(context, SodaMotion.fast),
+                duration: SodaMotion.of(context, SodaMotion.press),
+                curve: SodaMotion.enter,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(widget.radius),
-                  color: _hovering && enabled
-                      ? (dark ? Colors.white : Colors.black)
-                          .withValues(alpha: 0.045)
-                      : Colors.transparent,
+                  // Press reads stronger than hover, so a tap on
+                  // a card or row answers even where the scale
+                  // is too subtle to notice (long rows, desktop).
+                  color: !enabled
+                      ? Colors.transparent
+                      : _pressed
+                          ? (dark ? Colors.white : Colors.black)
+                              .withValues(alpha: dark ? 0.10 : 0.07)
+                          : _hovering
+                              ? (dark ? Colors.white : Colors.black)
+                                  .withValues(alpha: 0.05)
+                              : Colors.transparent,
                   border: Border.all(
                     color: _focused ? accent : Colors.transparent,
                     width: 2,
@@ -350,7 +388,10 @@ class SodaPillButton extends StatelessWidget {
       onTap: onTap,
       radius: 999,
       semanticLabel: label,
-      child: Container(
+      child: AnimatedOpacity(
+        duration: SodaMotion.of(context, SodaMotion.fast),
+        opacity: onTap == null ? 0.45 : 1,
+        child: Container(
         constraints: const BoxConstraints(minHeight: SodaLayout.touchTarget),
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
         decoration: BoxDecoration(
@@ -359,6 +400,12 @@ class SodaPillButton extends StatelessWidget {
           color: primary
               ? null
               : (dark ? Colors.white : Colors.black).withValues(alpha: 0.07),
+          border: Border.all(
+            color: primary
+                ? Colors.white.withValues(alpha: 0.28)
+                : scheme.onSurface.withValues(alpha: 0.08),
+            width: 0.5,
+          ),
           boxShadow: primary
               ? [
                   BoxShadow(
@@ -382,10 +429,12 @@ class SodaPillButton extends StatelessWidget {
               style: TextStyle(
                 fontSize: 15,
                 fontWeight: FontWeight.w600,
+                letterSpacing: -0.2,
                 color: foreground,
               ),
             ),
           ],
+        ),
         ),
       ),
     );
@@ -425,6 +474,10 @@ class SodaRoundIconButton extends StatelessWidget {
             ? BoxDecoration(
                 shape: BoxShape.circle,
                 color: scheme.onSurface.withValues(alpha: 0.08),
+                border: Border.all(
+                  color: scheme.onSurface.withValues(alpha: 0.07),
+                  width: 0.5,
+                ),
               )
             : null,
         child: Icon(icon, size: size, color: color ?? scheme.onSurface),
@@ -455,6 +508,10 @@ class SodaSegmented<T> extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(999),
         color: (dark ? Colors.white : Colors.black).withValues(alpha: 0.07),
+        border: Border.all(
+          color: scheme.onSurface.withValues(alpha: 0.06),
+          width: 0.5,
+        ),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -587,30 +644,36 @@ class _SodaEqualizerState extends State<SodaEqualizer>
   }
 }
 
-/// Thin animated progress line (mini player, karaoke cue).
-class SodaProgressLine extends StatelessWidget {
-  const SodaProgressLine({super.key, required this.progress, this.height = 3});
-  final double progress;
-  final double height;
+/// One loading state for every page: accent spinner over a
+/// quiet label, same size and spacing wherever a list is
+/// still arriving, instead of each page rolling its own.
+class SodaLoadingState extends StatelessWidget {
+  const SodaLoadingState({super.key, this.label = '正在加载…'});
+
+  final String label;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(999),
-      child: SizedBox(
-        height: height,
-        child: Stack(
+    return Padding(
+      padding: const EdgeInsets.all(SodaLayout.xxxl),
+      child: Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Container(color: scheme.onSurface.withValues(alpha: 0.16)),
-            AnimatedFractionallySizedBox(
-              duration:
-                  SodaMotion.of(context, const Duration(milliseconds: 240)),
-              curve: Curves.linear,
-              widthFactor: progress.clamp(0.0, 1.0).toDouble(),
-              child: Container(
-                decoration: BoxDecoration(gradient: context.sodaAccentGradient),
+            SizedBox(
+              width: 26,
+              height: 26,
+              child: CircularProgressIndicator(
+                strokeWidth: 2.5,
+                color: context.sodaAccent,
               ),
+            ),
+            const SizedBox(height: SodaLayout.md),
+            Text(
+              label,
+              textAlign: TextAlign.center,
+              style: SodaType.footnote(
+                  Theme.of(context).colorScheme.onSurfaceVariant),
             ),
           ],
         ),
@@ -687,13 +750,13 @@ class SodaNavDestination {
 }
 
 /// Soda 5.0 tab order, shared by the bottom capsule and the side
-/// nav: search, roam, Soda home, library, mine.
+/// nav: search, roam, Soda home, library, settings.
 const sodaNavDestinations = <SodaNavDestination>[
   SodaNavDestination(CupertinoIcons.search, '搜索'),
   SodaNavDestination(CupertinoIcons.dot_radiowaves_left_right, '漫游'),
-  SodaNavDestination(CupertinoIcons.music_note, 'Soda'),
-  SodaNavDestination(CupertinoIcons.music_note_list, '资料库'),
-  SodaNavDestination(CupertinoIcons.person_crop_circle, '我的'),
+  SodaNavDestination(CupertinoIcons.square_grid_2x2, 'Soda'),
+  SodaNavDestination(CupertinoIcons.rectangle_stack, '资料库'),
+  SodaNavDestination(CupertinoIcons.gear, '设置'),
 ];
 
 /// Wide-window side navigation: brand mark, destinations with a sliding
@@ -706,7 +769,6 @@ class SodaSideNav extends StatelessWidget {
     required this.queueOpen,
     required this.onToggleQueue,
     required this.queueCount,
-    this.onOpenCoverFlow,
   });
 
   final int tab;
@@ -715,9 +777,6 @@ class SodaSideNav extends StatelessWidget {
   final VoidCallback onToggleQueue;
   final int queueCount;
 
-  /// Opens the music-library Cover Flow; null hides the entry
-  /// (previews and goldens keep the plain destination list).
-  final VoidCallback? onOpenCoverFlow;
 
   @override
   Widget build(BuildContext context) {
@@ -784,6 +843,12 @@ class SodaSideNav extends StatelessWidget {
                           ],
                         )
                       : null,
+                  border: Border.all(
+                    color: tab == i
+                        ? context.sodaAccent.withValues(alpha: 0.24)
+                        : Colors.transparent,
+                    width: 0.5,
+                  ),
                 ),
                 child: Row(
                   children: [
@@ -816,44 +881,6 @@ class SodaSideNav extends StatelessWidget {
             const SizedBox(height: SodaLayout.xs),
           ],
           const Spacer(),
-          if (onOpenCoverFlow != null) ...[
-            SodaPressable(
-              onTap: onOpenCoverFlow,
-              radius: 14,
-              semanticLabel: '封面流',
-              child: Container(
-                constraints:
-                    const BoxConstraints(minHeight: SodaLayout.touchTarget),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                child: Row(
-                  children: [
-                    Icon(
-                      CupertinoIcons.square_stack_3d_up,
-                      size: 20,
-                      color: scheme.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: SodaLayout.md),
-                    Text(
-                      '封面流',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w500,
-                        color: scheme.onSurface,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      'Ctrl L',
-                      style: SodaType.caption(
-                        scheme.onSurfaceVariant.withValues(alpha: 0.7),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: SodaLayout.xs),
-          ],
           SodaPressable(
             onTap: onToggleQueue,
             radius: 14,
@@ -868,6 +895,12 @@ class SodaSideNav extends StatelessWidget {
                 color: queueOpen
                     ? context.sodaAccent.withValues(alpha: dark ? 0.22 : 0.12)
                     : Colors.transparent,
+                border: Border.all(
+                  color: queueOpen
+                      ? context.sodaAccent.withValues(alpha: 0.24)
+                      : Colors.transparent,
+                  width: 0.5,
+                ),
               ),
               child: Row(
                 children: [

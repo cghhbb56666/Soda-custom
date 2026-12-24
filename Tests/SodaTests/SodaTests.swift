@@ -406,6 +406,12 @@ final class LyricsUI21Tests: XCTestCase {
     func testSixLayoutsStructurallyDistinct() {
         let styles = LyricsPresentationStyle.allCases
         XCTAssertEqual(Set(styles.map(\.layoutKind)).count, 6)
+        // Every player style names its own lyric feature;
+        // no two styles present as the same thing.
+        XCTAssertEqual(Set(PlayerStyle.allCases.map(\.lyricFeature)).count, 6)
+        XCTAssertTrue(PlayerStyle.allCases.allSatisfy {
+            !$0.lyricFeature.isEmpty
+        })
         XCTAssertEqual(styles.filter(\.showsTimelineRail), [.turntable])
         XCTAssertEqual(styles.filter(\.showsTrackNumber), [.vinyl])
         XCTAssertEqual(styles.filter(\.showsGlassCard), [.glass])
@@ -1284,68 +1290,6 @@ final class StreamCacheRetryTests: XCTestCase {
     }
 }
 
-final class CoverFlowMathTests: XCTestCase {
-    func testCentreIsFlatAndFullSize() {
-        let t = CoverFlowMath.transform(distance: 0)
-        XCTAssertEqual(t.rotationDegrees, 0, accuracy: 0.001)
-        XCTAssertEqual(t.scale, 1, accuracy: 0.001)
-        XCTAssertEqual(t.xFactor, 0, accuracy: 0.001)
-        XCTAssertEqual(t.opacity, 1, accuracy: 0.001)
-    }
-    func testSidesMirrorEachOther() {
-        let left = CoverFlowMath.transform(distance: -2)
-        let right = CoverFlowMath.transform(distance: 2)
-        XCTAssertEqual(left.rotationDegrees, -right.rotationDegrees, accuracy: 0.001)
-        XCTAssertEqual(left.xFactor, -right.xFactor, accuracy: 0.001)
-        XCTAssertEqual(left.scale, right.scale, accuracy: 0.001)
-        XCTAssertEqual(left.opacity, right.opacity, accuracy: 0.001)
-    }
-    func testFartherIsSmallerDarkerAndBehind() {
-        var previous = CoverFlowMath.transform(distance: 0)
-        for d in [0.5, 1.0, 2.0, 3.0, 4.0] {
-            let t = CoverFlowMath.transform(distance: d)
-            XCTAssertLessThan(t.scale, previous.scale)
-            XCTAssertLessThan(t.opacity, previous.opacity)
-            XCTAssertLessThan(t.zIndex, previous.zIndex)
-            XCTAssertLessThanOrEqual(t.brightness, previous.brightness)
-            previous = t
-        }
-    }
-    func testTransformIsContinuous() {
-        // No stepped positions: a small drag moves every value a
-        // small amount, never a jump.
-        for base in stride(from: -3.0, through: 3.0, by: 0.25) {
-            let a = CoverFlowMath.transform(distance: base)
-            let b = CoverFlowMath.transform(distance: base + 0.01)
-            XCTAssertLessThan(abs(b.rotationDegrees - a.rotationDegrees), 1)
-            XCTAssertLessThan(abs(b.xFactor - a.xFactor), 0.05)
-            XCTAssertLessThan(abs(b.scale - a.scale), 0.01)
-        }
-    }
-    func testSnapUsesInertiaAndClamps() {
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 5, projectedOffset: 5.2, count: 100), 5)
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 5, projectedOffset: 9, count: 100), 7)
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 1, projectedOffset: -10, count: 100), 0)
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 98, projectedOffset: 200, count: 100), 99)
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 0, projectedOffset: 0, count: 1), 0)
-        XCTAssertEqual(CoverFlowMath.snapTarget(offset: 0, projectedOffset: 0, count: 0), 0)
-    }
-    func testVisibleWindowIsBoundedAtAnyQueueSize() {
-        XCTAssertEqual(CoverFlowMath.visibleRange(offset: 0, count: 1), [0])
-        XCTAssertEqual(CoverFlowMath.visibleRange(offset: 0.4, count: 2), [0, 1])
-        XCTAssertEqual(CoverFlowMath.visibleRange(offset: 500, count: 1000).count, 9)
-        XCTAssertEqual(CoverFlowMath.visibleRange(offset: 999, count: 1000).last, 999)
-        XCTAssertTrue(CoverFlowMath.visibleRange(offset: 0, count: 0).isEmpty)
-    }
-    func testRubberBandPastEnds() {
-        XCTAssertEqual(CoverFlowMath.rubberBanded(5, count: 10), 5)
-        XCTAssertLessThan(CoverFlowMath.rubberBanded(-2, count: 10), 0)
-        XCTAssertGreaterThan(CoverFlowMath.rubberBanded(-2, count: 10), -2)
-        XCTAssertGreaterThan(CoverFlowMath.rubberBanded(11, count: 10), 9)
-        XCTAssertLessThan(CoverFlowMath.rubberBanded(11, count: 10), 11)
-    }
-}
-
 final class Soda30Tests: XCTestCase {
     private func song(_ name: String, _ artist: String,
                       platform: Platform = .netease,
@@ -1430,9 +1374,9 @@ final class Soda30Tests: XCTestCase {
     }
 
     func testDNAStatistics() {
-        let a = song("甲", "歌手一", album: "专辑一", handle: "a")
-        let b = song("乙", "歌手一", album: "专辑一", handle: "b")
-        let c = song("丙", "歌手二", album: "专辑二", handle: "c")
+        let a = song("甲", "歌手一", handle: "a", album: "专辑一")
+        let b = song("乙", "歌手一", handle: "b", album: "专辑一")
+        let c = song("丙", "歌手二", handle: "c", album: "专辑二")
         let stats = [PlayStat(song: a, count: 5, lastMS: 1),
                      PlayStat(song: b, count: 1, lastMS: 2),
                      PlayStat(song: c, count: 1, lastMS: 3)]
@@ -1753,48 +1697,18 @@ final class SodaIntelligenceTests: XCTestCase {
     }
 }
 
-final class Soda60DetailAndCoverFlowTests: XCTestCase {
+final class Soda60DetailTests: XCTestCase {
     private func song(_ name: String, _ artist: String, album: String = "",
                       handle: String, durationMS: Int = 0) -> Song {
         Song(name: name, artist: artist, album: album,
              durationMS: durationMS, platform: .local, handle: handle)
     }
 
-    func testLibraryCoverFlowAlbumsFavouriteFirstThenLikedGroups() {
-        let liked = [
-            song("甲", "歌手一", album: "专辑一", handle: "1"),
-            song("乙", "歌手一", album: "专辑一", handle: "2"),
-            song("丙", "歌手二", album: "专辑二", handle: "3"),
-            song("丁", "歌手二", handle: "4"),
-        ]
-        let favourite = AlbumHit(id: "9", name: "专辑二", artist: "歌手二",
-                                 cover: nil, detail: "10 首")
-        let items = LibraryCoverFlowCatalog.items(
-            category: .albums, liked: liked, playlists: [], recent: [],
-            favouriteAlbums: [favourite])
-        XCTAssertEqual(items.map(\.title), ["专辑二", "专辑一"])
-        // The favourited album plays the liked copies already owned.
-        XCTAssertEqual(items.first?.playSongs.map(\.name), ["丙"])
-        XCTAssertEqual(items.last?.playSongs.count, 2)
-    }
 
-    func testLibraryCoverFlowPlaylistsLeadWithLiked() {
-        let liked = [song("甲", "歌手一", handle: "1")]
-        let playlist = Playlist(name: "我的", songs: liked)
-        let items = LibraryCoverFlowCatalog.items(
-            category: .playlists, liked: liked, playlists: [playlist],
-            recent: [], favouriteAlbums: [])
-        XCTAssertEqual(items.map(\.title), ["我喜欢的音乐", "我的"])
-    }
 
-    func testLibraryCoverFlowRecentDeduplicates() {
-        let a = song("甲", "歌手一", album: "专辑一", handle: "1")
-        let b = song("乙", "歌手一", album: "专辑一", handle: "2")
-        let items = LibraryCoverFlowCatalog.items(
-            category: .recent, liked: [], playlists: [],
-            recent: [a, b, a], favouriteAlbums: [])
-        XCTAssertEqual(items.map(\.title), ["甲", "乙"])
-    }
+
+
+
 
     func testSongListFilterSearchKeepsOriginalIndex() {
         let songs = [
@@ -1825,17 +1739,107 @@ final class Soda60DetailAndCoverFlowTests: XCTestCase {
             AlbumHit(id: "2", name: "专辑", artist: "歌手", cover: nil, detail: "10 首")))
         XCTAssertFalse(DetailCatalog.isEPOrSingle(
             AlbumHit(id: "3", name: "未知", artist: "歌手", cover: nil, detail: "")))
+        // Catalog kind wins over track count; zero is unknown.
+        XCTAssertTrue(DetailCatalog.isEPOrSingle(
+            AlbumHit(id: "4", name: "EP", artist: "歌手", cover: nil,
+                     detail: "6 首", type: "EP")))
+        XCTAssertFalse(DetailCatalog.isEPOrSingle(
+            AlbumHit(id: "5", name: "专辑", artist: "歌手", cover: nil,
+                     detail: "2 首", type: "专辑")))
+        XCTAssertFalse(DetailCatalog.isEPOrSingle(
+            AlbumHit(id: "6", name: "未知", artist: "歌手", cover: nil,
+                     detail: "0 首")))
     }
 
-    func testDetailCatalogCollaboratorsExcludeSelfAndRankByFrequency() {
-        let songs = [
-            song("甲", "主唱 / 嘉宾一", handle: "1"),
-            song("乙", "主唱 / 嘉宾一", handle: "2"),
-            song("丙", "主唱 / 嘉宾二", handle: "3"),
-            song("丁", "主唱", handle: "4"),
-        ]
-        let people = DetailCatalog.collaborators(songs: songs, excluding: "主唱")
-        XCTAssertEqual(people.map(\.name), ["嘉宾一", "嘉宾二"])
+    func testDetailCatalogHotSinglesAlwaysShown() {
+        let songs = (1...12).map { song("歌\($0)", "歌手", handle: "\($0)") }
+        XCTAssertEqual(DetailCatalog.hotSingles(songs).count, 10)
+        XCTAssertEqual(DetailCatalog.hotSingles(Array(songs.prefix(3))).count, 3)
+        XCTAssertTrue(DetailCatalog.hotSingles([]).isEmpty)
+    }
+
+    func testDetailCatalogAllSongsEntryOnlyBeyondHotSingles() {
+        // The entry lives inside the hot-singles section and
+        // only appears when it would reveal more songs.
+        XCTAssertFalse(DetailCatalog.hasSongsBeyondHotSingles(
+            total: 10, featured: 10))
+        XCTAssertFalse(DetailCatalog.hasSongsBeyondHotSingles(
+            total: 3, featured: 3))
+        XCTAssertFalse(DetailCatalog.hasSongsBeyondHotSingles(
+            total: 0, featured: 0))
+        XCTAssertTrue(DetailCatalog.hasSongsBeyondHotSingles(
+            total: 11, featured: 10))
+        XCTAssertTrue(DetailCatalog.hasSongsBeyondHotSingles(
+            total: 60, featured: 10))
+    }
+
+    func testDetailCatalogSongsAfterHotSinglesCompletesCatalogue() {
+        let songs = (1...12).map { song("歌\($0)", "歌手", handle: "\($0)") }
+        let hot = DetailCatalog.hotSingles(songs)
+        let rest = DetailCatalog.songsAfterHotSingles(
+            songs, featuredCount: hot.count)
+        XCTAssertEqual(rest.map(\.name), ["歌11", "歌12"])
+        // Hot singles plus the expanded remainder is the
+        // whole catalogue, in order, with nothing repeated.
+        XCTAssertEqual((hot + rest).map(\.name), songs.map(\.name))
+        // At or under the hot limit there is no remainder.
+        XCTAssertTrue(DetailCatalog.songsAfterHotSingles(
+            Array(songs.prefix(3)), featuredCount: 3).isEmpty)
+        XCTAssertTrue(DetailCatalog.songsAfterHotSingles(
+            [], featuredCount: 0).isEmpty)
+    }
+
+    func testDetailCatalogLatestAlbumByPublishTime() {
+        let old = AlbumHit(id: "1", name: "旧专辑", artist: "歌手",
+                           cover: nil, detail: "10 首",
+                           publishTime: 1_000_000_000_000)
+        let new = AlbumHit(id: "2", name: "新专辑", artist: "歌手",
+                           cover: nil, detail: "30 首",
+                           publishTime: 1_800_000_000_000)
+        let undated = AlbumHit(id: "3", name: "无日期", artist: "歌手",
+                               cover: nil, detail: "5 首")
+        XCTAssertEqual(
+            DetailCatalog.latestAlbum([old, undated, new])?.id, "2")
+        // No dates at all: no honest latest to feature.
+        XCTAssertNil(DetailCatalog.latestAlbum([undated]))
+        XCTAssertNil(DetailCatalog.latestAlbum([]))
+        XCTAssertNotNil(DetailCatalog.releaseDateText(new))
+        XCTAssertNil(DetailCatalog.releaseDateText(undated))
+    }
+
+    func testAppleArtistArtworkParse() {
+        let parsed = AppleArtistArtwork.parse(attributes: [
+            "name": "歌手",
+            "artwork": ["url": "https://img.example/a/{w}x{h}bb.jpg"],
+            "editorialArtwork": [
+                "centeredFullscreenBackground": [
+                    "url": "https://img.example/tall/{w}x{h}sr.jpg"],
+            ],
+            "editorialVideo": [
+                "motionArtistSquare1x1": [
+                    "video": "https://video.example/square.m3u8"],
+                "motionArtistFullscreen16x9": [
+                    "video": "https://video.example/wide.m3u8"],
+            ],
+        ])
+        XCTAssertEqual(parsed?.videoURL,
+                       "https://video.example/square.m3u8")
+        XCTAssertEqual(parsed?.imageURL,
+                       "https://img.example/tall/1200x1200sr.jpg")
+        // Still only, and nothing at all.
+        XCTAssertEqual(
+            AppleArtistArtwork.parse(attributes: [
+                "artwork": ["url": "https://img.example/a/{w}x{h}bb.jpg"],
+            ])?.imageURL, "https://img.example/a/1200x1200bb.jpg")
+        XCTAssertNil(AppleArtistArtwork.parse(attributes: [:]))
+        // Genre + biography for the info sheet, HTML cleaned.
+        let info = AppleArtistArtwork.parse(attributes: [
+            "genreNames": ["粤语流行"],
+            "editorialNotes": [
+                "standard": "第一段。\n<br />\n第二段<b>加粗</b>。"],
+        ])
+        XCTAssertEqual(info?.genre, "粤语流行")
+        XCTAssertEqual(info?.bio, "第一段。\n\n第二段加粗。")
     }
 
     func testDetailCatalogGroupedAlbumsMarkedLocal() {
@@ -1847,6 +1851,16 @@ final class Soda60DetailAndCoverFlowTests: XCTestCase {
         XCTAssertEqual(albums.count, 1)
         XCTAssertEqual(albums.first?.detail, "2 首")
         XCTAssertTrue(albums.first.map(DetailCatalog.isLocalAlbum) ?? false)
+    }
+
+    func testDetailCatalogDedupedAlbumsKeepsFirst() {
+        let albums = [
+            AlbumHit(id: "1", name: "专辑", artist: "歌手", cover: nil, detail: "10 首"),
+            AlbumHit(id: "2", name: "专辑", artist: "歌手", cover: nil, detail: "10 首"),
+            AlbumHit(id: "3", name: "另一张", artist: "歌手", cover: nil, detail: "9 首"),
+        ]
+        XCTAssertEqual(DetailCatalog.dedupedAlbums(albums).map(\.id),
+                       ["1", "3"])
     }
 
     func testFavouriteHitsRoundTripCodable() throws {
@@ -2130,24 +2144,6 @@ final class SodaGapFillTests: XCTestCase {
         XCTAssertTrue(covered.isEmpty)
     }
 
-    // 6.0 smart CoverFlow shelf mixes albums and artists.
-    func testSmartCoverFlowShelf() {
-        let liked = [
-            song("甲", "歌手一", album: "专辑一", handle: "1"),
-            song("乙", "歌手一", album: "专辑一", handle: "2"),
-            song("丙", "歌手二", album: "专辑二", handle: "3"),
-        ]
-        let favourite = ArtistHit(id: "a1", name: "歌手一", cover: nil,
-                                  detail: "")
-        let items = LibraryCoverFlowCatalog.items(
-            category: .smart, liked: liked, playlists: [],
-            recent: liked, favouriteAlbums: [],
-            favouriteArtists: [favourite])
-        XCTAssertTrue(items.contains { $0.title == "专辑一" })
-        XCTAssertTrue(items.contains { $0.title == "歌手一" })
-        XCTAssertEqual(items.first?.title, "专辑一")
-    }
-
     // Backup carries intelligence records and old files decode.
     func testBackupIntelligenceFieldsDecode() throws {
         let old = Data(#"{"app":"Soda","version":2,"liked":[],"playlists":[],"recent":[],"stats":[]}"#.utf8)
@@ -2163,5 +2159,91 @@ final class SodaGapFillTests: XCTestCase {
             SodaBackup.self, from: JSONEncoder().encode(backup))
         XCTAssertEqual(roundTrip.events?.count, 1)
         XCTAssertEqual(roundTrip.smartRules?.count, 1)
+    }
+
+    // Drag open / close thresholds match HAoMusic.
+    func testDragMetricsThresholds() {
+        XCTAssertFalse(SodaDragMetrics.shouldDismiss(
+            translation: 110, predicted: 190))
+        XCTAssertTrue(SodaDragMetrics.shouldDismiss(
+            translation: 111, predicted: 0))
+        XCTAssertTrue(SodaDragMetrics.shouldDismiss(
+            translation: 40, predicted: 191))
+        XCTAssertFalse(SodaDragMetrics.shouldExpand(
+            translation: -28, predicted: -72))
+        XCTAssertTrue(SodaDragMetrics.shouldExpand(
+            translation: -29, predicted: 0))
+        XCTAssertTrue(SodaDragMetrics.shouldExpand(
+            translation: -10, predicted: -73))
+    }
+
+    func testDragProgressScaleAndRubberBand() {
+        XCTAssertEqual(SodaMotion.dragProgress(offset: 0,
+                                               pageLength: 800), 0)
+        XCTAssertEqual(SodaMotion.dragProgress(offset: 400,
+                                               pageLength: 800), 0.5)
+        XCTAssertEqual(SodaMotion.dragProgress(offset: 1600,
+                                               pageLength: 800), 1)
+        XCTAssertEqual(SodaMotion.dragScale(progress: 0), 1)
+        XCTAssertEqual(SodaMotion.dragScale(progress: 1), 0.94,
+                       accuracy: 0.001)
+        XCTAssertEqual(SodaMotion.dragCornerRadius(progress: 1), 28)
+        // Rubber band resists and keeps the sign.
+        XCTAssertLessThan(SodaMotion.rubberBand(56, limit: 56), 56)
+        XCTAssertGreaterThan(SodaMotion.rubberBand(-56, limit: 56), -56)
+        XCTAssertEqual(SodaMotion.rubberBand(0, limit: 56), 0)
+    }
+}
+
+final class ShareDeepLinkTests: XCTestCase {
+    func testSongShareRoundTrip() {
+        let song = Song(name: "晴天", artist: "周杰伦", album: "叶惠美",
+                        cover: "https://example.com/c.jpg",
+                        durationMS: 269000, platform: .netease,
+                        handle: "186016", numericID: "186016")
+        let payload = SodaSharePayload.song(song)
+        XCTAssertTrue(payload.webURL.absoluteString
+            .hasPrefix("https://hao-music-source.hao030610.workers.dev/share?d="))
+        // No blocked web link in the text WeChat receives.
+        XCTAssertFalse(payload.text.contains("http"))
+        guard case .song(let parsed)? = SodaDeepLink.parse(payload.appURL)
+        else { return XCTFail("song link did not parse") }
+        XCTAssertEqual(parsed.name, "晴天")
+        XCTAssertEqual(parsed.artist, "周杰伦")
+        XCTAssertEqual(parsed.handle, "186016")
+        XCTAssertEqual(parsed.platform, .netease)
+        guard case .song? = SodaDeepLink.parse(payload.webURL)
+        else { return XCTFail("web link did not parse") }
+        // WeChat copy code: the whole share text copied
+        // out of WeChat must parse back to the song.
+        XCTAssertTrue(payload.text.contains("SODA口令："))
+        guard case .song(let copied)? =
+                SodaDeepLink.parse(text: payload.text)
+        else { return XCTFail("copy code did not parse") }
+        XCTAssertEqual(copied.handle, "186016")
+    }
+    func testArtistAndOwnPlaylistRoundTrip() {
+        let artist = SodaSharePayload.artist(
+            ArtistHit(id: "6452", name: "周杰伦", cover: nil, detail: ""))
+        guard case .artist(let hit)? = SodaDeepLink.parse(artist.appURL)
+        else { return XCTFail("artist link did not parse") }
+        XCTAssertEqual(hit.id, "6452")
+        let list = Playlist(name: "我的歌单", songs: [
+            Song(name: "a", artist: "b", platform: .qq, handle: "m1"),
+            Song(name: "local", artist: "b", platform: .local, handle: ""),
+        ])
+        let payload = SodaSharePayload.ownPlaylist(list)
+        guard case .ownPlaylist(let parsed)? =
+            SodaDeepLink.parse(payload.appURL)
+        else { return XCTFail("playlist link did not parse") }
+        XCTAssertEqual(parsed.name, "我的歌单")
+        XCTAssertEqual(parsed.songs.count, 1)
+        XCTAssertEqual(parsed.songs.first?.platform, .qq)
+    }
+    func testGarbageLinkRejected() {
+        XCTAssertNil(SodaDeepLink.parse(
+            URL(string: "soda://share/d/not-base64!!")!))
+        XCTAssertNil(SodaDeepLink.parse(
+            URL(string: "https://example.com/")!))
     }
 }

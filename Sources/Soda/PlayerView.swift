@@ -102,7 +102,8 @@ struct SystemVolumeSlider: View {
     @State private var bridge = VolumeWriteBridge.Writer()
 
     var body: some View {
-        AppleSlider(fraction: Double(volume.value), trackHeight: trackHeight) { fraction in
+        AppleSlider(fraction: Double(volume.value), accessibilityTitle: "系统音量",
+                    trackHeight: trackHeight) { fraction in
             let level = Float(fraction)
             volume.show(level)
             bridge.set(level)
@@ -191,6 +192,7 @@ private struct AppleSliderRail: View {
 
 private struct AppleSlider: View {
     var fraction: Double
+    var accessibilityTitle: String = "播放进度"
     var fillColor: Color = .white
     var trackColor: Color = .white.opacity(AppleSliderStyle.trackOpacity)
     var trackHeight: CGFloat = AppleSliderStyle.trackHeight
@@ -249,6 +251,21 @@ private struct AppleSlider: View {
             acceptedGesture = false
             isDragging = false
         }
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityValue("\(Int((fraction.isFinite ? min(max(fraction, 0), 1) : 0) * 100))%")
+        .accessibilityHint("上下滑动调整")
+        .accessibilityAdjustableAction { direction in
+            let current = fraction.isFinite ? min(max(fraction, 0), 1) : 0
+            let next: Double
+            switch direction {
+            case .increment: next = min(current + 0.05, 1)
+            case .decrement: next = max(current - 0.05, 0)
+            @unknown default: return
+            }
+            onChanged(next)
+            onEnded(next)
+        }
     }
 
     private func fraction(at point: CGPoint, size: CGSize) -> Double? {
@@ -277,6 +294,18 @@ enum PlayerStyle: String, CaseIterable, Identifiable {
         case .vinyl: return "黑胶唱片"
         }
     }
+    /// What makes this style's lyrics its own, shown in the
+    /// in-player style menu so switching is a real choice.
+    var lyricFeature: String {
+        switch self {
+        case .classic: return "左对齐大字，当前行圆点标记"
+        case .fullscreen: return "居中舞台大字，逐字点亮带进度"
+        case .poster: return "衬线海报字，当前行带时间标记"
+        case .turntable: return "金色时间轴节点，紧凑衬线字"
+        case .glass: return "每行毛玻璃卡片，当前行最亮"
+        case .vinyl: return "轨道编号与唱片环，分隔线排版"
+        }
+    }
 }
 
 // Spinning record wrapper. The angle state lives here, not in
@@ -296,9 +325,52 @@ struct DiscSpin<Content: View>: View {
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .milliseconds(50)) }
                     catch { return }
-                    angle += 2.25
+                    // Keep the animation phase bounded during long sessions.
+                    angle = (angle + 2.25).truncatingRemainder(dividingBy: 360)
                 }
             }
+    }
+}
+
+/// Average cover colour for the dynamic backdrop, cached per
+/// cover so swiping back and forth never recomputes it.
+final class CoverColourCache {
+    static let shared = CoverColourCache()
+    private let cache = NSCache<NSString, UIColor>()
+    private let context = CIContext(options: [.useSoftwareRenderer: false])
+
+    func cached(_ key: String) -> Color? {
+        cache.object(forKey: key as NSString).map { Color($0) }
+    }
+
+    func colour(for song: Song) async -> Color? {
+        await colour(key: song.cover ?? song.id, cover: song.cover)
+    }
+
+
+
+    private func colour(key: String, cover: String?) async -> Color? {
+        if let hit = cached(key) { return hit }
+        guard let image = await CoverCache.shared.image(for: cover),
+              let cg = image.cgImage else { return nil }
+        let context = self.context
+        let colour = await Task.detached(priority: .userInitiated) { () -> UIColor? in
+            let ci = CIImage(cgImage: cg)
+            guard let filter = CIFilter(name: "CIAreaAverage",
+                                        parameters: [kCIInputImageKey: ci,
+                                                     kCIInputExtentKey: CIVector(cgRect: ci.extent)]),
+                  let output = filter.outputImage else { return nil }
+            var pixel = [UInt8](repeating: 0, count: 4)
+            context.render(output, toBitmap: &pixel, rowBytes: 4,
+                           bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                           format: .RGBA8,
+                           colorSpace: CGColorSpaceCreateDeviceRGB())
+            return UIColor(red: CGFloat(pixel[0]) / 255,
+                           green: CGFloat(pixel[1]) / 255,
+                           blue: CGFloat(pixel[2]) / 255, alpha: 1)
+        }.value
+        if let colour { cache.setObject(colour, forKey: key as NSString) }
+        return colour.map { Color($0) }
     }
 }
 
@@ -320,7 +392,16 @@ struct PlayerView: View {
     // leave only the utility bar at the bottom. No top chrome: the
     // page dismisses by swiping down, like the reference.
     private enum Panel { case lyrics, queue, comments }
+    private enum ImmersiveCover: Identifiable {
+        case carMode
+        var id: String {
+            switch self {
+            case .carMode: return "carMode"
+            }
+        }
+    }
     @State private var panel: Panel = .lyrics
+    @State private var immersiveCover: ImmersiveCover?
     @State private var showLyrics = false
     @State private var controlsCollapsed = false
     @State private var controlsGeneration = 0
@@ -338,16 +419,19 @@ struct PlayerView: View {
     @State private var exitDragLocked = false
     @State private var exitDismissing = false
     @State private var bounceScale: CGFloat = 1
+    /// Downward drag offset while closing, following the
+    /// finger like HAoMusic; springs back under threshold.
+    @State private var dismissOffset: CGFloat = 0
+    @State private var dismissOffsetX: CGFloat = 0
     @State private var breathScale: CGFloat = 1
     @State private var artistHit: ArtistHit?
-    @State private var showCarMode = false
-    @State private var showCoverFlow = false
     @State private var showPoster = false
     @State private var showRingtone = false
     @State private var editingQueue = false
     @State private var showClearQueueConfirm = false
     @State private var queueMessage: String?
     @State private var resolvingArtist = false
+    @State private var artistResolveTask: Task<Void, Never>?
     @State private var artistMessage: String?
     @State private var comments: [SongComment] = []
     @State private var commentsLoading = false
@@ -384,25 +468,51 @@ struct PlayerView: View {
             let exitProgress = min(max(
                 exitDragX / max(geo.size.width, 1), 0), 1)
             let exitCard = min(exitProgress * 3, 1)
+            // 下滑退出（官方 0.1.1）也走同一套变卡片效果。
+            let dragCard = max(exitCard, min(dismissProgress(
+                width: geo.size.width, height: geo.size.height) * 3, 1))
             let metrics = AppleControlMetrics(
                 width: max(0, min(max(0, min(geo.size.width - 48, 960)) - 16, 420)),
                 height: geo.size.height)
-            ZStack {
+            ZStack(alignment: .topLeading) {
+                Color.black
+                    .frame(width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                           height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
+                // Backdrop fills the whole screen edge to
+                // edge, status bar and home indicator
+                // included, like Apple Music: no black
+                // band top or bottom. It is centred on
+                // the page and only grows past the safe
+                // area; shifting it by the insets (the
+                // old code) pushed it off one edge.
                 backdrop(size: CGSize(
                     width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
                     height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom),
                     styled: playerStyle != .classic)
-                    .offset(x: (geo.safeAreaInsets.trailing - geo.safeAreaInsets.leading) / 2,
-                            y: (geo.safeAreaInsets.bottom - geo.safeAreaInsets.top) / 2)
                 if let song = player.current {
                     page(song, size: geo.size, metrics: metrics)
+                        // Style switches cross-fade the whole
+                        // page instead of snapping between the
+                        // classic and styled trees.
+                        .id(playerStyle)
+                        .transition(.opacity.combined(
+                            with: .scale(scale: 0.985)))
+                        .offset(x: geo.safeAreaInsets.leading,
+                                y: geo.safeAreaInsets.top)
                 } else {
                     EmptyState(title: "还没播放", icon: "music.note")
                         .foregroundStyle(.white)
                         .frame(width: geo.size.width, height: geo.size.height)
+                        .offset(x: geo.safeAreaInsets.leading,
+                                y: geo.safeAreaInsets.top)
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
+            // Frame spans the full screen including safe
+            // areas: framing to the safe area clipped the
+            // backdrop to it, leaving black bands top and
+            // bottom (官方 0.1.1 全屏修复).
+            .frame(width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                   height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom)
             .overlay(alignment: .leading) {
                 // 右滑时左边缘一道阴影，和底下首页分开
                 // （用渐变不用 shadow，免得整页重绘卡顿）。
@@ -414,11 +524,26 @@ struct PlayerView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(.white.opacity(0.45))
+                    .frame(width: SodaDragMetrics.indicatorWidth,
+                           height: SodaDragMetrics.indicatorHeight)
+                    .padding(.top, geo.safeAreaInsets.top + 8)
+                    .accessibilityHidden(true)
+            }
             .clipShape(RoundedRectangle(
-                cornerRadius: 38 * exitCard, style: .continuous)
-                .inset(by: -80 * (1 - exitCard)))
-            .scaleEffect(1 - 0.08 * exitCard)
-            .offset(x: exitDragX)
+                cornerRadius: 38 * dragCard, style: .continuous)
+                .inset(by: -80 * (1 - dragCard)))
+            .scaleEffect(1 - 0.08 * dragCard)
+            // The enlarged frame starts at the safe area
+            // origin, so shift it back by the insets to
+            // reach the screen edge; exitDragX / dismissOffset
+            // are the finger-following exit offsets.
+            .offset(x: exitDragX - geo.safeAreaInsets.leading,
+                    y: dismissOffset - geo.safeAreaInsets.top)
+            .animation(reduceMotion ? nil
+                       : .easeInOut(duration: 0.38), value: playerStyle)
             // The close swipe covers the page but never starts in
             // the bottom controls: dragging the progress bar (or the
             // volume slider) rightward used to close the player.
@@ -436,11 +561,16 @@ struct PlayerView: View {
         // whatever the theme's own text colour is.
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
-        .fullScreenCover(isPresented: $showCoverFlow) {
-            CoverFlowView().environmentObject(player).environmentObject(library)
-        }
-        .fullScreenCover(isPresented: $showCarMode) {
-            CarModeView().environmentObject(player).environmentObject(library)
+        // A single presentation slot avoids competing full-screen
+        // covers on the same player view (Home uses the same pattern).
+        .fullScreenCover(item: $immersiveCover) { destination in
+            switch destination {
+            case .carMode:
+                CarModeView()
+                    .environmentObject(player)
+                    .environmentObject(library)
+                    .sodaDragDismiss()
+            }
         }
         .sheet(isPresented: $showPoster) {
             LyricPosterView().environmentObject(player)
@@ -490,9 +620,26 @@ struct PlayerView: View {
         } message: {
             Text("正在播放的这首会保留，其他歌曲会从队列移除。")
         }
+        .onDisappear {
+            artistResolveTask?.cancel()
+            artistResolveTask = nil
+            resolvingArtist = false
+        }
         .onChange(of: player.current?.id) { _ in
             scrubbing = nil
+            artistResolveTask?.cancel()
+            artistResolveTask = nil
+            resolvingArtist = false
             registerControlsActivity()
+        }
+        .onChange(of: scenePhase) { phase in
+            // A system interruption can cancel an in-flight volume drag
+            // without delivering DragGesture.onEnded. Release the player
+            // page's scrub guard so the next navigation gesture still works.
+            if phase != .active, knobStartLevel != nil {
+                knobStartLevel = nil
+                noteScrubGesture(active: false)
+            }
         }
         .onChange(of: player.isPlaying) { _ in registerControlsActivity() }
         .onChange(of: panel) { _ in registerControlsActivity() }
@@ -565,15 +712,12 @@ struct PlayerView: View {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
-        .ignoresSafeArea()
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.55),
-                   value: player.current?.id)
         .accessibilityHidden(true)
         // Load the cover colour for every style, not only the
         // classic backdrop that used to own this task.
         .task(id: player.current?.id) {
             guard let song = player.current else { return }
-            if let colour = await CoverFlowColourCache.shared
+            if let colour = await CoverColourCache.shared
                 .colour(for: song), player.current?.id == song.id {
                 withAnimation(reduceMotion ? nil
                               : .easeInOut(duration: 0.6)) {
@@ -612,7 +756,7 @@ struct PlayerView: View {
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.6),
                        value: song.id)
             .task(id: song.id) {
-                if let colour = await CoverFlowColourCache.shared
+                if let colour = await CoverColourCache.shared
                     .colour(for: song), player.current?.id == song.id {
                     withAnimation(reduceMotion ? nil
                                   : .easeInOut(duration: 0.6)) {
@@ -824,6 +968,14 @@ struct PlayerView: View {
         .foregroundStyle(.white)
     }
 
+    private func dismissProgress(width: CGFloat,
+                                 height: CGFloat) -> CGFloat {
+        max(SodaMotion.dragProgress(offset: dismissOffset,
+                                    pageLength: height),
+            SodaMotion.dragProgress(offset: dismissOffsetX,
+                                    pageLength: width))
+    }
+
     private func dismissDrag(pageWidth: CGFloat = 0,
                              pageHeight: CGFloat = 0,
                              excludedBottomHeight: CGFloat = 0,
@@ -851,8 +1003,15 @@ struct PlayerView: View {
                 let w = value.translation.width
                 let h = value.translation.height
                 if !exitDragLocked {
+                    // 下滑跟手（官方 0.1.1）：竖直占主导时整页
+                    // 跟着手指往下，松手过阈值关闭、没过弹回。
+                    if allowDown, h > 0, h > abs(w) {
+                        dismissOffset = h
+                        return
+                    }
                     guard w > 8, w > abs(h) * 1.15 else { return }
                     exitDragLocked = true
+                    dismissOffset = 0
                 }
                 exitDragX = max(0, w - 8)
             }
@@ -891,10 +1050,11 @@ struct PlayerView: View {
                     }
                 } else if allowDown, h > 90, h > abs(w), exitDragX == 0 {
                     dismiss()
-                } else if exitDragX != 0 {
+                } else if exitDragX != 0 || dismissOffset != 0 {
                     withAnimation(.spring(response: 0.32,
                                           dampingFraction: 0.86)) {
                         exitDragX = 0
+                        dismissOffset = 0
                     }
                 }
             }
@@ -1042,15 +1202,43 @@ struct PlayerView: View {
                 .environment(\.editMode, .constant(.active))
                 .frame(maxHeight: .infinity)
             } else {
-                ScrollView(showsIndicators: false) {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(player.queue.enumerated()),
-                                id: \.offset) { _, song in
-                            queueRow(song, accent: accent)
-                        }
+                // Long-press drag reorders without entering
+                // edit mode, and rows swipe for next/delete,
+                // like the system queue. The move writes the
+                // real queue, never a display copy.
+                List {
+                    ForEach(Array(player.queue.enumerated()),
+                            id: \.offset) { index, song in
+                        queueRow(song, accent: accent)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets())
+                            .listRowSeparator(.hidden)
+                            .swipeActions(edge: .trailing,
+                                          allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    if song.id == player.current?.id {
+                                        queueMessage = "正在播放的歌曲不能从队列删除，先切到下一首再删。"
+                                    }
+                                    player.removeFromQueue(
+                                        at: IndexSet([index]))
+                                } label: {
+                                    Label("移出队列",
+                                          systemImage: "trash")
+                                }
+                                Button {
+                                    player.playNext(song)
+                                } label: {
+                                    Label("下一首播放",
+                                          systemImage: "text.line.first.and.arrowtriangle.forward")
+                                }
+                                .tint(accent)
+                            }
                     }
-                    .padding(.bottom, 16)
+                    .onMove { player.moveQueue(from: $0, to: $1) }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .frame(maxHeight: .infinity)
             }
         }
     }
@@ -1368,9 +1556,6 @@ struct PlayerView: View {
         }
         .frame(width: size.width, height: size.height)
         .clipped()
-        .ignoresSafeArea()
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3),
-                   value: player.current?.id)
         .accessibilityHidden(true)
     }
 
@@ -1856,7 +2041,7 @@ struct PlayerView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-                Text(player.quality.name)
+                Text(player.actualQualityLabel)
                     .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(text)
@@ -1875,7 +2060,7 @@ struct PlayerView: View {
                 lineWidth: 0.6))
             .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
-        .accessibilityLabel("选择音质，当前\(player.quality.name)，拿不到时自动降档")
+        .accessibilityLabel("选择音质，实际\(player.actualQualityLabel)，最高\(player.quality.name)，拿不到时自动降档")
     }
 
     private func styledScrubber(metrics: AppleControlMetrics, fill: Color,
@@ -2276,7 +2461,7 @@ struct PlayerView: View {
                     Text("正在播放")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundStyle(cream)
-                    Text("黑胶唱片 · \(player.quality.name)")
+                    Text("黑胶唱片 · \(player.actualQualityLabel)")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.55))
                 }
@@ -2344,7 +2529,7 @@ struct PlayerView: View {
                     }
                 }
                 styledUtilityButton(icon: "square.and.arrow.up", label: "", color: cream, s: s) {
-                    showPoster = true
+                    if let song = player.current { SodaShare.present(.song(song)) }
                 }
             }
             .frame(height: 48 * s)
@@ -2386,7 +2571,7 @@ struct PlayerView: View {
                 .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
                 Spacer(minLength: 8)
                 likeButton(song, color: .white, filled: sodaColor, size: 22)
-                Button { showPoster = true } label: {
+                Button { SodaShare.present(.song(song)) } label: {
                     Image(systemName: "square.and.arrow.up")
                         .font(.system(size: 20, weight: .medium))
                         .frame(width: 48, height: 48).contentShape(Rectangle())
@@ -2602,7 +2787,7 @@ struct PlayerView: View {
                         }
                     }
                     if !song.album.isEmpty {
-                        Text("\(song.album) · \(player.quality.name)")
+                        Text("\(song.album) · \(player.actualQualityLabel)")
                             .font(.system(size: 14 * s))
                             .foregroundStyle(.white.opacity(0.5))
                             .lineLimit(1)
@@ -2632,7 +2817,7 @@ struct PlayerView: View {
                 }
                 styledUtilityButton(icon: "square.and.arrow.up", label: "分享",
                                     color: cream, s: s) {
-                    showPoster = true
+                    if let song = player.current { SodaShare.present(.song(song)) }
                 }
             }
             .padding(.horizontal, 26)
@@ -2701,8 +2886,8 @@ struct PlayerView: View {
                         .lineLimit(1).minimumScaleFactor(0.6)
                     artistButton(song, font: .system(size: 17 * s),
                                  color: cream.opacity(0.85))
-                    Text(song.album.isEmpty ? "\(player.quality.name)"
-                         : "《\(song.album)》 · \(player.quality.name)")
+                    Text(song.album.isEmpty ? "\(player.actualQualityLabel)"
+                         : "《\(song.album)》 · \(player.actualQualityLabel)")
                         .font(.system(size: 14 * s))
                         .foregroundStyle(cream.opacity(0.65))
                         .lineLimit(1)
@@ -2735,7 +2920,7 @@ struct PlayerView: View {
                 }
                 styledUtilityButton(icon: "square.and.arrow.up", label: "分享",
                                     color: cream, s: s) {
-                    showPoster = true
+                    if let song = player.current { SodaShare.present(.song(song)) }
                 }
             }
             .padding(.horizontal, 28)
@@ -2807,8 +2992,21 @@ struct PlayerView: View {
                         SystemVolume.shared.refresh()
                     }
             )
+            .accessibilityElement()
             .accessibilityLabel("音量")
             .accessibilityValue("\(Int(level * 100))%")
+            .accessibilityHint("上下滑动调整系统音量")
+            .accessibilityAdjustableAction { direction in
+                let step = 0.05
+                let next: Double
+                switch direction {
+                case .increment: next = min(level + step, 1)
+                case .decrement: next = max(level - step, 0)
+                @unknown default: return
+                }
+                SystemVolume.shared.show(Float(next))
+                knobWriter.set(Float(next))
+            }
             VStack(spacing: 1) {
                 Text("音量").font(.system(size: 12 * s))
                 Text("VOLUME").font(.system(size: 8 * s)).tracking(2).opacity(0.75)
@@ -2914,7 +3112,7 @@ struct PlayerView: View {
                 }
                 styledUtilityButton(icon: "square.and.arrow.up", label: "分享",
                                     color: .white, s: s, glassCircle: true) {
-                    showPoster = true
+                    if let song = player.current { SodaShare.present(.song(song)) }
                 }
                 airplayUtility(label: "隔空播放", color: .white, s: s,
                                glassCircle: true)
@@ -3000,9 +3198,12 @@ struct PlayerView: View {
     private func openArtist(_ name: String, from song: Song) {
         guard !resolvingArtist else { return }
         resolvingArtist = true
-        Task { @MainActor in
+        artistResolveTask?.cancel()
+        artistResolveTask = Task { @MainActor in
             let hit = await SearchService.resolveArtist(name)
+            guard !Task.isCancelled else { return }
             resolvingArtist = false
+            artistResolveTask = nil
             guard player.current?.artist == song.artist else { return }
             if let hit { artistHit = hit }
             else { artistMessage = "没找到歌手「\(name)」" }
@@ -3028,6 +3229,9 @@ struct PlayerView: View {
             Button { library.toggleLike(song) } label: {
                 Label(library.isLiked(song) ? "取消喜欢" : "我喜欢", systemImage: "heart")
             }
+            Button { SodaShare.present(.song(song)) } label: {
+                Label("分享歌曲", systemImage: "square.and.arrow.up")
+            }
             Menu {
                 ForEach(Quality.allCases) { q in
                     Button { player.setQuality(q) } label: {
@@ -3037,6 +3241,25 @@ struct PlayerView: View {
                     }
                 }
             } label: { Label("音质", systemImage: "waveform") }
+            Menu {
+                ForEach(PlayerStyle.allCases) { style in
+                    Button {
+                        withAnimation(reduceMotion ? nil
+                                      : .easeInOut(duration: 0.38)) {
+                            playerStyleRaw = style.rawValue
+                            panel = .lyrics
+                            showLyrics = true
+                        }
+                    } label: {
+                        if playerStyle == style {
+                            Label("\(style.name) · \(style.lyricFeature)",
+                                  systemImage: "checkmark")
+                        } else {
+                            Text("\(style.name) · \(style.lyricFeature)")
+                        }
+                    }
+                }
+            } label: { Label("播放器样式", systemImage: "square.stack.3d.up") }
             Menu {
                 ForEach(EQPreset.allCases) { preset in
                     Button { player.eqPreset = preset } label: {
@@ -3071,10 +3294,7 @@ struct PlayerView: View {
             Button { showPoster = true } label: {
                 Label("歌词海报", systemImage: "photo.on.rectangle")
             }
-            Button { showCoverFlow = true } label: {
-                Label("Cover Flow", systemImage: "square.stack.3d.up")
-            }
-            Button { showCarMode = true } label: {
+            Button { immersiveCover = .carMode } label: {
                 Label("车载模式", systemImage: "car.fill")
             }
             Button { showRingtone = true } label: {
@@ -3264,7 +3484,7 @@ private struct PlayerScrubber: View {
             HStack(spacing: 4) {
                 Image(systemName: "waveform")
                     .font(.system(size: 10, weight: .semibold))
-                Text(player.quality.name)
+                Text(player.actualQualityLabel)
                     .font(.system(size: 11, weight: .semibold))
             }
             .foregroundStyle(.white)
@@ -3278,7 +3498,7 @@ private struct PlayerScrubber: View {
             .overlay(Capsule().strokeBorder(glassRim, lineWidth: 0.6))
             .shadow(color: .black.opacity(0.18), radius: 6, y: 2)
         }
-        .accessibilityLabel("选择音质，当前\(player.quality.name)，拿不到时自动降档")
+        .accessibilityLabel("选择音质，实际\(player.actualQualityLabel)，最高\(player.quality.name)，拿不到时自动降档")
     }
 
     private static func timeText(_ s: Double) -> String {

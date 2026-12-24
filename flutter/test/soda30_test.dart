@@ -409,9 +409,9 @@ void main() {
             home: Scaffold(body: SodaHomePage(store: store, player: player))),
       );
       await tester.pump();
-      expect(find.text('Soda'), findsWidgets);
+      expect(find.text('发现属于你的音乐'), findsOneWidget);
       expect(find.byType(Soda30EntrySection), findsOneWidget);
-      expect(find.text('开始听'), findsOneWidget);
+      expect(find.text('快速开始'), findsOneWidget);
       expect(find.text('Soda Now'), findsOneWidget);
       expect(find.text('智能发现'), findsOneWidget);
       await tester.scrollUntilVisible(find.text('备份增强'), 200,

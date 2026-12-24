@@ -186,7 +186,7 @@ jobs:
           xcrun simctl io "$UDID" screenshot /tmp/soda-screenshots/lyrics-poster-maxfont.png
           xcrun simctl ui "$UDID" content_size large || true
           xcrun simctl ui "$UDID" appearance light
-          for page in onboarding search roam library settings themes liked recent downloads import artist album playlist comments report diagnostics storage car offline ringtone poster coverflow; do
+          for page in onboarding search roam library settings themes liked recent downloads import artist album playlist comments report diagnostics storage car offline ringtone poster; do
             xcrun simctl terminate "$UDID" com.haostudio.soda || true
             xcrun simctl launch "$UDID" com.haostudio.soda -soda.onboardingDone YES -sodaScreenshotPage "$page"
             sleep 10

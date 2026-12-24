@@ -1,8 +1,8 @@
 part of 'main.dart';
 
 // ---------------------------------------------------------------------------
-// Soda 6.0 (Android + Windows): Coda-style detail pages and the
-// music-library Cover Flow. Design language only — large hero
+// Soda 6.0 (Android + Windows): detail pages and the
+// Design language — large hero
 // artwork over a cover-tinted wash, pill play/shuffle actions,
 // horizontal shelves, quiet metadata capsules — written against
 // Soda's own tokens and widgets. Nothing here touches the
@@ -11,6 +11,28 @@ part of 'main.dart';
 // ---------------------------------------------------------------------------
 
 enum SodaDetailKind { artist, album, playlist, localPlaylist, collection }
+
+/// Newest release by publish time for the artist page's
+/// featured card. Undated albums never win over dated
+/// ones; with no dates there is no honest latest.
+AlbumItem? soda60LatestAlbum(List<AlbumItem> albums) {
+  AlbumItem? best;
+  for (final album in albums) {
+    final at = album.publishTime ?? 0;
+    if (at > 0 && (best == null || at > (best.publishTime ?? 0))) {
+      best = album;
+    }
+  }
+  return best;
+}
+
+/// "2026年7月3日" for the featured latest-album card.
+String? soda60ReleaseDateText(AlbumItem album) {
+  final at = album.publishTime ?? 0;
+  if (at <= 0) return null;
+  final d = DateTime.fromMillisecondsSinceEpoch(at);
+  return '${d.year}年${d.month}月${d.day}日';
+}
 
 enum SodaSongSort { original, title, artist, duration }
 
@@ -80,7 +102,7 @@ String soda60SongsMeta(List<Song> songs) {
 /// Albums grouped out of a song list (artist page fallback shelf
 /// when the catalog shelf is empty or offline). Each group keeps
 /// its songs, so tapping one opens exactly those tracks.
-List<CoverFlowLibraryItem> soda60AlbumGroups(List<Song> songs) {
+List<SodaShelfItem> soda60AlbumGroups(List<Song> songs) {
   final groups = <String, List<Song>>{};
   final order = <String>[];
   for (final song in songs) {
@@ -95,7 +117,7 @@ List<CoverFlowLibraryItem> soda60AlbumGroups(List<Song> songs) {
   }
   return [
     for (final key in order)
-      CoverFlowLibraryItem(
+      SodaShelfItem(
         title: groups[key]!.first.album,
         subtitle: groups[key]!.first.artist,
         cover: groups[key]!
@@ -122,9 +144,69 @@ List<CoverFlowLibraryItem> soda60AlbumGroups(List<Song> songs) {
 
 // ------------------------- dynamic backdrop -------------------------------
 
+/// Average cover colour for the dynamic backdrop, cached per
+/// cover URL so swiping back and forth never refetches it.
+abstract final class CoverColour {
+  static final Map<String, Color> _cache = {};
+  static final Map<String, Future<Color?>> _inFlight = {};
+
+  static Color? cached(String? url) => url == null ? null : _cache[url];
+
+  static Future<Color?> of(String? url) {
+    if (url == null || url.isEmpty) return Future.value(null);
+    final hit = _cache[url];
+    if (hit != null) return Future.value(hit);
+    // Backdrop and hero can ask for the same cover in the same
+    // frame; share one fetch instead of racing duplicates.
+    return _inFlight.putIfAbsent(url, () async {
+      try {
+        return await _load(url);
+      } finally {
+        _inFlight.remove(url);
+      }
+    });
+  }
+
+  static Future<Color?> _load(String url) async {
+    try {
+      final Uint8List bytes;
+      if (url.startsWith('http')) {
+        final response = await http.get(Uri.parse(sodaCoverUrl(url)!), headers: const {
+          'User-Agent':
+              'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15',
+        }).timeout(const Duration(seconds: 10));
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          return null;
+        }
+        bytes = response.bodyBytes;
+      } else {
+        bytes = await File(url).readAsBytes();
+      }
+      // Decode straight to 1x1: the codec averages the frame.
+      final codec =
+          await instantiateImageCodec(bytes, targetWidth: 1, targetHeight: 1);
+      final frame = await codec.getNextFrame();
+      final data =
+          await frame.image.toByteData(format: ImageByteFormat.rawRgba);
+      frame.image.dispose();
+      codec.dispose();
+      if (data == null || data.lengthInBytes < 3) return null;
+      final colour = Color.fromARGB(
+          255, data.getUint8(0), data.getUint8(1), data.getUint8(2));
+      // Bounded: a long browsing session must not keep every
+      // cover colour it ever saw.
+      if (_cache.length >= 96) _cache.remove(_cache.keys.first);
+      _cache[url] = colour;
+      return colour;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 /// Cover-tinted backdrop shared by the player and detail heroes:
 /// the artwork blurred wide under a theme-aware wash, with the
-/// average cover colour (cached by CoverFlowColour) driving the
+/// average cover colour (cached by CoverColour) driving the
 /// gradient. Reduced motion snaps instead of cross-fading.
 class SodaDynamicBackdrop extends StatefulWidget {
   const SodaDynamicBackdrop({
@@ -136,7 +218,7 @@ class SodaDynamicBackdrop extends StatefulWidget {
 
   final String? cover;
 
-  /// Dark wash for the full-screen Cover Flow; otherwise the
+  /// Dark wash for immersive surfaces; otherwise the
   /// wash follows the theme so text stays readable in both.
   final bool dark;
 
@@ -164,12 +246,12 @@ class _SodaDynamicBackdropState extends State<SodaDynamicBackdrop> {
 
   Future<void> _load() async {
     final cover = widget.cover;
-    final cached = CoverFlowColour.cached(cover);
+    final cached = CoverColour.cached(cover);
     if (cached != null) {
       if (mounted && _colour != cached) setState(() => _colour = cached);
       return;
     }
-    final colour = await CoverFlowColour.of(cover);
+    final colour = await CoverColour.of(cover);
     if (!mounted || colour == null || widget.cover != cover) return;
     setState(() => _colour = colour);
   }
@@ -177,7 +259,7 @@ class _SodaDynamicBackdropState extends State<SodaDynamicBackdrop> {
   Widget? _artwork(String cover) {
     if (cover.startsWith('http')) {
       return Image.network(
-        cover,
+        sodaCoverUrl(cover)!,
         fit: BoxFit.cover,
         cacheWidth: 320,
         errorBuilder: (_, __, ___) => const SizedBox.expand(),
@@ -253,44 +335,11 @@ class _SodaDynamicBackdropState extends State<SodaDynamicBackdrop> {
   }
 }
 
-// ----------------------- cover flow library mode --------------------------
-
-enum CoverFlowMode { queue, library }
-
-enum CoverFlowLibraryCategory { albums, artists, playlists, recent, smart }
-
-extension CoverFlowLibraryCategoryName on CoverFlowLibraryCategory {
-  String get label => switch (this) {
-        CoverFlowLibraryCategory.albums => '收藏专辑',
-        CoverFlowLibraryCategory.artists => '关注歌手',
-        CoverFlowLibraryCategory.playlists => '收藏歌单',
-        CoverFlowLibraryCategory.recent => '最近',
-        CoverFlowLibraryCategory.smart => '智能歌单',
-      };
-
-  String get emptyTitle => switch (this) {
-        CoverFlowLibraryCategory.albums => '还没有收藏专辑',
-        CoverFlowLibraryCategory.artists => '还没有关注歌手',
-        CoverFlowLibraryCategory.playlists => '还没有歌单',
-        CoverFlowLibraryCategory.recent => '还没有最近播放',
-        CoverFlowLibraryCategory.smart => '还没有智能歌单',
-      };
-
-  String get emptyMessage => switch (this) {
-        CoverFlowLibraryCategory.albums => '搜一张专辑，打开详情点「收藏」，它就会出现在这里。',
-        CoverFlowLibraryCategory.artists => '搜一位歌手，打开详情点「关注」，它就会出现在这里。',
-        CoverFlowLibraryCategory.playlists => '新建或收藏一个歌单，它就会出现在这里。',
-        CoverFlowLibraryCategory.recent => '播放几首歌，最近听过的专辑会出现在这里。',
-        CoverFlowLibraryCategory.smart => '在智能资料库里按规则建一个智能歌单，它就会出现在这里。',
-      };
-}
-
-/// One cover in the library Cover Flow (also reused for the
-/// artist page album shelf). Exactly one payload is set: a
-/// catalog album / playlist, a local playlist, or a ready song
-/// group (recent albums, grouped artist tracks).
-class CoverFlowLibraryItem {
-  const CoverFlowLibraryItem({
+/// One cover on a detail-page shelf. Exactly one payload is
+/// set: a catalog album / playlist, a local playlist, or a
+/// ready song group (grouped artist tracks).
+class SodaShelfItem {
+  const SodaShelfItem({
     required this.title,
     required this.subtitle,
     this.cover,
@@ -316,113 +365,12 @@ class CoverFlowLibraryItem {
       '${album?.id ?? artist?.id ?? playlistItem?.id ?? localPlaylist?.id ?? title}|$subtitle';
 }
 
-/// Library Cover Flow contents per category, straight from the
-/// store — favourites the user actually saved, their own
-/// playlists, and recent listening grouped by album.
-List<CoverFlowLibraryItem> soda60LibraryItems(
-  Store store,
-  CoverFlowLibraryCategory category,
-) {
-  switch (category) {
-    case CoverFlowLibraryCategory.albums:
-      return [
-        for (final album in store.favoriteAlbums)
-          CoverFlowLibraryItem(
-            title: album.name,
-            subtitle: album.artist.isEmpty ? '专辑' : album.artist,
-            cover: album.cover,
-            badge: '专辑',
-            album: album,
-          ),
-      ];
-    case CoverFlowLibraryCategory.artists:
-      return [
-        for (final artist in store.favoriteArtists)
-          CoverFlowLibraryItem(
-            title: artist.name,
-            subtitle: '已关注的歌手',
-            cover: artist.cover,
-            badge: '歌手',
-            artist: artist,
-          ),
-      ];
-    case CoverFlowLibraryCategory.playlists:
-      return [
-        for (final item in store.favoritePlaylists)
-          CoverFlowLibraryItem(
-            title: item.name,
-            subtitle: item.count > 0 ? '收藏歌单 · ${item.count} 首' : '收藏歌单',
-            cover: item.cover,
-            badge: '歌单',
-            playlistItem: item,
-          ),
-        for (final playlist in store.playlists)
-          CoverFlowLibraryItem(
-            title: playlist.name,
-            subtitle: '我的歌单 · ${playlist.songs.length} 首',
-            cover: playlist.songs.map((s) => s.cover).firstWhere(
-                (c) => c != null && c.isNotEmpty,
-                orElse: () => null),
-            badge: '歌单',
-            localPlaylist: playlist,
-            songs: playlist.songs,
-          ),
-      ];
-    case CoverFlowLibraryCategory.recent:
-      final groups = <String, List<Song>>{};
-      final order = <String>[];
-      for (final song in store.recent) {
-        final title = song.album.trim().isEmpty ? song.name : song.album;
-        final key = '${title.toLowerCase()}|${song.artist.toLowerCase()}';
-        if (!groups.containsKey(key)) {
-          groups[key] = [];
-          order.add(key);
-        }
-        groups[key]!.add(song);
-      }
-      return [
-        for (final key in order)
-          CoverFlowLibraryItem(
-            title: groups[key]!.first.album.trim().isEmpty
-                ? groups[key]!.first.name
-                : groups[key]!.first.album,
-            subtitle:
-                '${groups[key]!.first.artist} · 最近听过 ${groups[key]!.length} 首',
-            cover: groups[key]!.map((s) => s.cover).firstWhere(
-                (c) => c != null && c.isNotEmpty,
-                orElse: () => null),
-            badge: '最近',
-            songs: groups[key],
-          ),
-      ];
-    case CoverFlowLibraryCategory.smart:
-      // Smart classification: rule playlists evaluated live
-      // against the library, same as the smart library page.
-      return [
-        for (final rule in Soda30Data.instance.smartRules)
-          () {
-            final songs = SmartLibraryEngine.evaluateRule(rule, store);
-            return CoverFlowLibraryItem(
-              title: rule.name,
-              subtitle: '${rule.summary} · ${songs.length} 首',
-              cover: songs
-                  .map((song) => song.cover)
-                  .firstWhere((c) => c != null && c.isNotEmpty,
-                      orElse: () => null),
-              badge: '智能歌单',
-              songs: songs,
-            );
-          }(),
-      ];
-  }
-}
-
-/// Opens the detail page for a library Cover Flow item.
-void soda60OpenLibraryItem(
+/// Opens the detail page for a shelf item.
+void soda60OpenShelfItem(
   BuildContext context, {
   required Store store,
   required PlayerCtl player,
-  required CoverFlowLibraryItem item,
+  required SodaShelfItem item,
 }) {
   final Widget page;
   if (item.album != null) {
@@ -448,35 +396,62 @@ void soda60OpenLibraryItem(
       initialSongs: item.songs ?? const [],
     );
   }
-  Navigator.of(context).push(MaterialPageRoute(builder: (_) => page));
-}
-
-/// Loads a library item's songs for "play all" without opening
-/// its detail page first.
-Future<List<Song>> soda60LibraryItemSongs(CoverFlowLibraryItem item) async {
-  if (item.songs != null) return item.songs!;
-  if (item.album != null) return ApiExtra.albumSongs(item.album!);
-  if (item.artist != null) return ApiExtra.artistSongs(item.artist!);
-  if (item.playlistItem != null) {
-    return ApiExtra.playlistSongs(item.playlistItem!);
-  }
-  return const [];
+  // Cover-to-detail transition: the selected cover should
+  // feel like it turns into the album / artist / playlist page,
+  // rather than navigating with an unrelated default slide.
+  HapticFeedback.selectionClick();
+  Navigator.of(context).push(PageRouteBuilder<void>(
+    transitionDuration: const Duration(milliseconds: 420),
+    reverseTransitionDuration: const Duration(milliseconds: 320),
+    pageBuilder: (context, animation, secondaryAnimation) => page,
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      final reduceMotion = MediaQuery.disableAnimationsOf(context);
+      if (reduceMotion) {
+        return FadeTransition(opacity: animation, child: child);
+      }
+      final eased = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return AnimatedBuilder(
+        animation: eased,
+        child: child,
+        builder: (context, child) {
+          final progress = eased.value;
+          final matrix = Matrix4.identity()
+            ..setEntry(3, 2, 0.0014)
+            ..rotateY((1 - progress) * -0.24);
+          return Opacity(
+            opacity: progress.clamp(0.0, 1.0),
+            child: Transform(
+              alignment: Alignment.centerLeft,
+              transform: matrix,
+              child: Transform.scale(
+                scale: 0.965 + (0.035 * progress),
+                alignment: Alignment.centerLeft,
+                child: child,
+              ),
+            ),
+          );
+        },
+      );
+    },
+  ));
 }
 
 // ------------------------------ detail page -------------------------------
 
-/// Related shelves for a detail page (artist albums + similar
-/// artists, or an album's related albums).
+/// Related shelves for a detail page (artist albums, or an
+/// album's related albums).
 class SodaRelated {
   const SodaRelated({
     this.albums = const [],
-    this.artists = const [],
     this.playlists = const [],
   });
   final List<AlbumItem> albums;
-  final List<ArtistItem> artists;
   final List<PlaylistItem> playlists;
-  bool get isEmpty => albums.isEmpty && artists.isEmpty && playlists.isEmpty;
+  bool get isEmpty => albums.isEmpty && playlists.isEmpty;
 }
 
 /// Soda 6.0 detail page for artists, albums, playlists and
@@ -516,17 +491,9 @@ class SodaDetailPage extends StatefulWidget {
         kind: SodaDetailKind.artist,
         artist: artist,
         loadSongs: () => ApiExtra.artistSongs(artist),
-        relatedLoader: () async {
-          if (store.offline) return const SodaRelated();
-          final parts = await Future.wait([
-            ApiExtra.artistAlbums(artist),
-            ApiExtra.similarArtists(artist),
-          ]);
-          return SodaRelated(
-            albums: parts[0] as List<AlbumItem>,
-            artists: parts[1] as List<ArtistItem>,
-          );
-        },
+        relatedLoader: () async => store.offline
+            ? const SodaRelated()
+            : SodaRelated(albums: await ApiExtra.artistAlbums(artist)),
       );
 
   factory SodaDetailPage.album({
@@ -608,12 +575,26 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
   List<Song> _songs = const [];
   bool _loading = false;
   bool _loadFailed = false;
+  int _loadGeneration = 0;
   SodaRelated _related = const SodaRelated();
+  ArtistHeroArtwork? _heroArtwork;
+  bool _relatedLoading = false;
+  final _scrollController = ScrollController();
+
+  /// Scroll offset for the hero parallax, kept out of setState
+  /// so scrolling rebuilds only the hero artwork layer.
+  final _scrollOffset = ValueNotifier<double>(0);
+  // Filter/sort result cache: the page rebuilds on every
+  // player notification (position ticks included), and
+  // re-filtering + re-sorting the whole list each tick is
+  // pure waste when neither the list nor the query moved.
+  List<Song>? _visibleCache;
+  int _visibleCacheKey = 0;
   final _searchController = TextEditingController();
   final _searchFocus = FocusNode();
   String _query = '';
+  bool _showSearch = false;
   SodaSongSort _sort = SodaSongSort.original;
-  bool _showAllHot = false;
   String _relatedSubtitle = '';
 
   // Batch download progress (detail hero chip).
@@ -637,23 +618,57 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
     if (widget.initialSongs != null) _songs = widget.initialSongs!;
     if (widget.loadSongs != null) _load();
     if (widget.relatedLoader != null) _loadRelated();
+    if (widget.kind == SodaDetailKind.artist) {
+      AppleArtistArtwork.fetch(_title).then((art) {
+        if (mounted && art != null) {
+          setState(() => _heroArtwork = art);
+        }
+      });
+    }
+    // No top bar, only the floating icons: the scroll
+    // offset feeds the hero parallax and nothing else.
+    _scrollController.addListener(() {
+      if (_scrollController.hasClients) {
+        _scrollOffset.value = _scrollController.offset;
+      }
+    });
   }
 
   @override
   void dispose() {
+    // Stop a batch download between songs rather than
+    // letting it run on with no page to report to.
+    _batchCancel = true;
+    _scrollController.dispose();
+    _scrollOffset.dispose();
     _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
   }
 
+  List<Song> _visibleSongs(List<Song> all) {
+    var key = Object.hash(_query, _sort, all.length);
+    for (final song in all) {
+      key = Object.hash(key, song.id);
+    }
+    if (_visibleCache != null && key == _visibleCacheKey) {
+      return _visibleCache!;
+    }
+    final visible = soda60FilterSortSongs(all, query: _query, sort: _sort);
+    _visibleCache = visible;
+    _visibleCacheKey = key;
+    return visible;
+  }
+
   Future<void> _load() async {
+    final generation = ++_loadGeneration;
     setState(() {
       _loading = true;
       _loadFailed = false;
     });
     try {
       final songs = await widget.loadSongs!();
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _songs = songs;
         _loading = false;
@@ -663,7 +678,7 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
         _loadRelatedPlaylists(songs);
       }
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || generation != _loadGeneration) return;
       setState(() {
         _loading = false;
         _loadFailed = true;
@@ -672,11 +687,18 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
   }
 
   Future<void> _loadRelated() async {
+    _relatedLoading = true;
     try {
       final related = await widget.relatedLoader!();
-      if (mounted) setState(() => _related = related);
+      if (mounted) {
+        setState(() {
+          _related = related;
+          _relatedLoading = false;
+        });
+      }
     } catch (_) {
       // Shelves are decoration; the song list stands without them.
+      if (mounted) setState(() => _relatedLoading = false);
     }
   }
 
@@ -696,13 +718,18 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
       widget.playlistItem != null;
 
   void _toggleFavorite() {
-    final now = switch (widget.kind) {
-      SodaDetailKind.artist => store.toggleFavoriteArtist(widget.artist!),
-      SodaDetailKind.album => store.toggleFavoriteAlbum(widget.album!),
-      SodaDetailKind.playlist =>
-        store.toggleFavoritePlaylist(widget.playlistItem!),
-      _ => false,
-    };
+    // By payload, not kind: a page built with a kind but no
+    // matching item must not crash on the favourite chip.
+    final bool now;
+    if (widget.artist != null) {
+      now = store.toggleFavoriteArtist(widget.artist!);
+    } else if (widget.album != null) {
+      now = store.toggleFavoriteAlbum(widget.album!);
+    } else if (widget.playlistItem != null) {
+      now = store.toggleFavoritePlaylist(widget.playlistItem!);
+    } else {
+      return;
+    }
     if (widget.kind == SodaDetailKind.artist) {
       toast(context, now ? '已关注「$_title」' : '已取消关注「$_title」');
     } else {
@@ -748,16 +775,19 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
   /// share sheet, falling back to the clipboard where sharing
   /// is unavailable.
   Future<void> _share(List<Song> songs) async {
-    final text = switch (widget.kind) {
-      SodaDetailKind.artist => '歌手「$_title」· Soda',
-      SodaDetailKind.album =>
-        '专辑「$_title」${widget.album!.artist.isEmpty ? '' : ' - ${widget.album!.artist}'} · Soda',
-      _ => '歌单「$_title」· ${songs.length} 首 · Soda',
+    final payload = switch (widget.kind) {
+      SodaDetailKind.artist when widget.artist != null =>
+        SodaSharePayload.artist(widget.artist!),
+      SodaDetailKind.album when widget.album != null =>
+        SodaSharePayload.album(widget.album!),
+      SodaDetailKind.playlist when widget.playlistItem != null =>
+        SodaSharePayload.playlist(widget.playlistItem!),
+      _ => SodaSharePayload.ownPlaylist(_title, songs),
     };
     try {
-      await Share.share(text);
+      await shareSodaPayload(payload);
     } catch (_) {
-      await Clipboard.setData(ClipboardData(text: text));
+      await Clipboard.setData(ClipboardData(text: payload.text));
       if (mounted) toast(context, '已复制到剪贴板');
     }
   }
@@ -927,16 +957,18 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
       animation: Listenable.merge([store, player]),
       builder: (context, _) {
         final all = _allSongs;
-        final visible = soda60FilterSortSongs(all, query: _query, sort: _sort);
+        final visible = _visibleSongs(all);
         final filtering = _query.trim().isNotEmpty;
-        // Artist pages lead with the hot tracks; the rest unfold
-        // on request instead of burying the shelves below.
-        final hotLimit = widget.kind == SodaDetailKind.artist &&
-                !filtering &&
-                _sort == SodaSongSort.original &&
-                !_showAllHot
-            ? 10
-            : visible.length;
+        // Artist pages lead with the hot tracks. The
+        // all-songs entry lives inside the hot-singles
+        // section, right under the list, and opens the whole
+        // catalogue on its own page instead of unfolding
+        // hundreds of rows over the shelves below.
+        final canToggleAllHot = widget.kind == SodaDetailKind.artist &&
+            !filtering &&
+            _sort == SodaSongSort.original &&
+            visible.length > 10;
+        final hotLimit = canToggleAllHot ? 10 : visible.length;
         final shown = visible.take(hotLimit).toList();
         return CallbackShortcuts(
           bindings: {
@@ -961,198 +993,207 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
             },
             child: Scaffold(
               body: SodaBackground(
-                child: SafeArea(
-                  bottom: false,
-                  child: AdaptiveContent(
-                    maxWidth: 920,
-                    child: CustomScrollView(
-                      slivers: [
-                        SliverAppBar(
-                          backgroundColor: Colors.transparent,
-                          pinned: true,
-                          title: Text(
-                            _title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          actions: [
-                            if (widget.localPlaylist != null)
-                              IconButton(
-                                tooltip: '删除歌单',
-                                icon:
-                                    const Icon(CupertinoIcons.trash, size: 20),
-                                onPressed: _confirmDeleteLocalPlaylist,
-                              ),
-                          ],
-                        ),
-                        SliverToBoxAdapter(child: _hero(context, all, visible)),
-                        if (all.isNotEmpty) ...[
-                          SliverToBoxAdapter(child: _searchBar(context)),
-                          SliverToBoxAdapter(
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(
-                                  SodaLayout.inset,
-                                  SodaLayout.md,
-                                  SodaLayout.inset,
-                                  SodaLayout.sm),
-                              child: SectionHeader(
-                                title: switch (widget.kind) {
-                                  SodaDetailKind.artist => '热门歌曲',
-                                  SodaDetailKind.playlist ||
-                                  SodaDetailKind.localPlaylist =>
-                                    '歌单歌曲',
-                                  _ => '歌曲',
-                                },
-                                subtitle: filtering
-                                    ? '找到 ${visible.length} 首，点一首直接播放'
-                                    : widget.localPlaylist != null &&
-                                            _sort == SodaSongSort.original
-                                        ? '共 ${all.length} 首，拖动排序，点移除移出歌单'
-                                        : '共 ${all.length} 首，点一首直接播放',
-                              ),
-                            ),
-                          ),
-                          if (shown.isEmpty)
-                            const SliverToBoxAdapter(
-                              child: SodaEmptyState(
-                                title: '没有匹配的歌曲',
-                                icon: CupertinoIcons.search,
-                                message: '换个关键词，或清空搜索看全部。',
-                              ),
-                            )
-                          else if (widget.localPlaylist != null &&
-                              !filtering &&
-                              _sort == SodaSongSort.original)
-                            // Local playlist, plain order: drag to
-                            // reorder, remove per row. Filtering or
-                            // sorting falls back to the plain list
-                            // (remove still works there).
-                            SliverReorderableList(
-                              itemCount: shown.length,
-                              // ignore: deprecated_member_use
-                              onReorder: (from, to) => _reorderLocalPlaylist(
-                                  from, to > from ? to - 1 : to),
-                              itemBuilder: (context, i) => SongRow(
-                                key: ValueKey('local-$i-${shown[i].id}'),
-                                song: shown[i],
-                                index: i,
-                                playing: player.current?.id == shown[i].id,
-                                equalizerPlaying: player.playing,
-                                liked: store.isLiked(shown[i]),
-                                onLike: () => store.toggleLiked(shown[i]),
-                                trailing: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    IconButton(
-                                      tooltip: '移出歌单',
-                                      icon: const Icon(
-                                          CupertinoIcons.minus_circle,
-                                          size: 20),
-                                      onPressed: () =>
-                                          _removeFromLocalPlaylist(shown[i]),
-                                    ),
-                                    ReorderableDragStartListener(
-                                      index: i,
-                                      child: const Padding(
-                                        padding: EdgeInsets.symmetric(
-                                            horizontal: 6, vertical: 10),
-                                        child: Icon(
-                                            CupertinoIcons.line_horizontal_3,
-                                            size: 18),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                onTap: () => player.playQueue(visible, i),
-                              ),
-                            )
-                          else
-                            SliverList.builder(
-                              itemCount: shown.length,
-                              itemBuilder: (context, i) => SongRow(
-                                song: shown[i],
-                                index: i,
-                                playing: player.current?.id == shown[i].id,
-                                equalizerPlaying: player.playing,
-                                liked: store.isLiked(shown[i]),
-                                onLike: () => store.toggleLiked(shown[i]),
-                                trailing: widget.localPlaylist == null
-                                    ? null
-                                    : IconButton(
-                                        tooltip: '移出歌单',
-                                        icon: const Icon(
-                                            CupertinoIcons.minus_circle,
-                                            size: 20),
-                                        onPressed: () =>
-                                            _removeFromLocalPlaylist(shown[i]),
-                                      ),
-                                onTap: () => player.playQueue(visible, i),
-                              ),
-                            ),
-                          if (shown.length < visible.length)
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    // The hero bleeds edge to edge; everything
+                    // below it stays in a readable centred
+                    // column on wide windows.
+                    final sidePad = max(0.0, (constraints.maxWidth - 920) / 2);
+                    SliverPadding centred(Widget sliver) => SliverPadding(
+                          padding: EdgeInsets.symmetric(horizontal: sidePad),
+                          sliver: sliver,
+                        );
+                    return Stack(
+                      children: [
+                        CustomScrollView(
+                          controller: _scrollController,
+                          slivers: [
                             SliverToBoxAdapter(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: SodaLayout.inset,
-                                    vertical: SodaLayout.sm),
-                                child: OutlinedButton(
-                                  onPressed: () =>
-                                      setState(() => _showAllHot = true),
-                                  child: Text('展开全部 ${visible.length} 首'),
+                                child: _hero(context, all, visible,
+                                    filtering: filtering)),
+                            // Artist order: hero, latest-album
+                            // card, song ranking, then the
+                            // album / EP shelves below.
+                            if (widget.kind == SodaDetailKind.artist &&
+                                !filtering)
+                              centred(SliverToBoxAdapter(
+                                  child: _latestAlbumCard(context))),
+                            if (all.isNotEmpty) ...[
+                              if (widget.kind != SodaDetailKind.artist ||
+                                  _showSearch ||
+                                  filtering)
+                                centred(SliverToBoxAdapter(
+                                    child: _searchBar(context))),
+                              centred(SliverToBoxAdapter(
+                                child: Padding(
+                                  padding: const EdgeInsets.fromLTRB(
+                                      SodaLayout.inset,
+                                      SodaLayout.md,
+                                      SodaLayout.inset,
+                                      SodaLayout.sm),
+                                  child: widget.kind ==
+                                          SodaDetailKind.artist &&
+                                      !filtering
+                                      ? _rankingHeader(context, all)
+                                      : SectionHeader(
+                                    title: switch (widget.kind) {
+                                      SodaDetailKind.artist => '歌曲排行',
+                                      SodaDetailKind.playlist ||
+                                      SodaDetailKind.localPlaylist =>
+                                        '歌单歌曲',
+                                      _ => '歌曲',
+                                    },
+                                    subtitle: filtering
+                                        ? '找到 ${visible.length} 首，点一首直接播放'
+                                        : widget.localPlaylist != null &&
+                                                _sort == SodaSongSort.original
+                                            ? '共 ${all.length} 首，拖动排序，点移除移出歌单'
+                                            : '共 ${all.length} 首，点一首直接播放',
+                                  ),
                                 ),
-                              ),
-                            ),
-                        ] else if (_loading)
-                          const SliverToBoxAdapter(
-                            child: Padding(
-                              padding: EdgeInsets.all(SodaLayout.xxxl),
-                              child: Center(
+                              )),
+                              if (shown.isEmpty)
+                                centred(const SliverToBoxAdapter(
+                                  child: SodaEmptyState(
+                                    title: '没有匹配的歌曲',
+                                    icon: CupertinoIcons.search,
+                                    message: '换个关键词，或清空搜索看全部。',
+                                  ),
+                                ))
+                              else if (widget.localPlaylist != null &&
+                                  !filtering &&
+                                  _sort == SodaSongSort.original)
+                                // Local playlist, plain order: drag to
+                                // reorder, remove per row. Filtering or
+                                // sorting falls back to the plain list
+                                // (remove still works there).
+                                centred(SliverReorderableList(
+                                  itemCount: shown.length,
+                                  // ignore: deprecated_member_use
+                                  onReorder: (from, to) =>
+                                      _reorderLocalPlaylist(
+                                          from, to > from ? to - 1 : to),
+                                  itemBuilder: (context, i) => SongRow(
+                                    key: ValueKey('local-$i-${shown[i].id}'),
+                                    song: shown[i],
+                                    index: i,
+                                    playing: player.current?.id == shown[i].id,
+                                    equalizerPlaying: player.playing,
+                                    liked: store.isLiked(shown[i]),
+                                    onLike: () => store.toggleLiked(shown[i]),
+                                    trailing: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        IconButton(
+                                          tooltip: '移出歌单',
+                                          icon: const Icon(
+                                              CupertinoIcons.minus_circle,
+                                              size: 20),
+                                          onPressed: () =>
+                                              _removeFromLocalPlaylist(
+                                                  shown[i]),
+                                        ),
+                                        ReorderableDragStartListener(
+                                          index: i,
+                                          child: const Padding(
+                                            padding: EdgeInsets.symmetric(
+                                                horizontal: 6, vertical: 10),
+                                            child: Icon(
+                                                CupertinoIcons
+                                                    .line_horizontal_3,
+                                                size: 18),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    onTap: () => player.playQueue(visible, i),
+                                  ),
+                                ))
+                              else
+                                centred(SliverList.builder(
+                                  itemCount: shown.length,
+                                  itemBuilder: (context, i) => SongRow(
+                                    song: shown[i],
+                                    index: widget.kind ==
+                                            SodaDetailKind.artist
+                                        ? null
+                                        : i,
+                                    subtitleOverride: widget.kind ==
+                                            SodaDetailKind.artist
+                                        ? (shown[i].album.isEmpty
+                                            ? shown[i].artist
+                                            : shown[i].album)
+                                        : null,
+                                    playing: player.current?.id == shown[i].id,
+                                    equalizerPlaying: player.playing,
+                                    liked: store.isLiked(shown[i]),
+                                    onLike: widget.kind ==
+                                            SodaDetailKind.artist
+                                        ? null
+                                        : () => store.toggleLiked(shown[i]),
+                                    trailing: widget.kind ==
+                                            SodaDetailKind.artist
+                                        ? _rowMenu(context, shown[i])
+                                        : widget.localPlaylist == null
+                                        ? null
+                                        : IconButton(
+                                            tooltip: '移出歌单',
+                                            icon: const Icon(
+                                                CupertinoIcons.minus_circle,
+                                                size: 20),
+                                            onPressed: () =>
+                                                _removeFromLocalPlaylist(
+                                                    shown[i]),
+                                          ),
+                                    onTap: () => player.playQueue(visible, i),
+                                  ),
+                                )),
+                              if (canToggleAllHot)
+                                centred(SliverToBoxAdapter(
+                                  child: _allSongsEntry(
+                                      context, all),
+                                )),
+                            ] else if (_loading)
+                              centred(const SliverToBoxAdapter(
+                                child: SodaLoadingState(label: '正在整理歌曲…'),
+                              ))
+                            else
+                              centred(SliverToBoxAdapter(
                                 child: Column(
-                                  mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    CircularProgressIndicator(),
-                                    SizedBox(height: SodaLayout.md),
-                                    Text('正在整理歌曲…'),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          )
-                        else
-                          SliverToBoxAdapter(
-                            child: Column(
-                              children: [
-                                SodaEmptyState(
-                                  title:
-                                      store.offline && widget.loadSongs != null
+                                    SodaEmptyState(
+                                      title: store.offline &&
+                                              widget.loadSongs != null
                                           ? '离线模式，暂时加载不了'
                                           : '还没有歌曲',
-                                  icon: CupertinoIcons.music_note,
-                                  message: _loadFailed
-                                      ? '没有拿到歌曲，检查网络后重试。'
-                                      : '收藏或添加歌曲后会出现在这里。',
+                                      icon: CupertinoIcons.music_note,
+                                      message: _loadFailed
+                                          ? '没有拿到歌曲，检查网络后重试。'
+                                          : '收藏或添加歌曲后会出现在这里。',
+                                    ),
+                                    if (widget.loadSongs != null)
+                                      OutlinedButton.icon(
+                                        onPressed: _loading ? null : _load,
+                                        icon: const Icon(
+                                            CupertinoIcons.arrow_clockwise,
+                                            size: 16),
+                                        label: const Text('重试'),
+                                      ),
+                                  ],
                                 ),
-                                if (widget.loadSongs != null)
-                                  OutlinedButton.icon(
-                                    onPressed: _loading ? null : _load,
-                                    icon: const Icon(
-                                        CupertinoIcons.arrow_clockwise,
-                                        size: 16),
-                                    label: const Text('重试'),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ..._shelves(context, all),
-                        const SliverToBoxAdapter(
-                            child: SizedBox(height: SodaLayout.xxxl)),
+                              )),
+                            // Album / EP shelves under the
+                            // ranking (the all-songs entry
+                            // closes the ranking section).
+                            ..._shelves(context, all, sidePad: sidePad),
+                            const SliverToBoxAdapter(
+                                child: SizedBox(height: SodaLayout.xxxl)),
+                          ],
+                        ),
+                        _floatingBar(context),
                       ],
-                    ),
-                  ),
+                    );
+                  },
                 ),
               ),
             ),
@@ -1162,201 +1203,955 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
     );
   }
 
-  Widget _hero(BuildContext context, List<Song> all, List<Song> visible) {
-    final scheme = Theme.of(context).colorScheme;
-    final cover = widget.cover ??
-        all
-            .map((s) => s.cover)
-            .firstWhere((c) => c != null && c.isNotEmpty, orElse: () => null);
-    final circular = widget.kind == SodaDetailKind.artist;
-    Widget metaCapsule(String text) => Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(999),
-            color: scheme.surface.withValues(alpha: 0.55),
-            border: Border.all(
-              color: scheme.onSurface.withValues(alpha: 0.10),
-              width: 0.5,
-            ),
-          ),
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              fontFeatures: const [FontFeature.tabularFigures()],
-              color: scheme.onSurfaceVariant,
-            ),
-          ),
-        );
-
-    Widget actions({required bool centered}) => Column(
-          crossAxisAlignment:
-              centered ? CrossAxisAlignment.center : CrossAxisAlignment.start,
-          children: [
-            PlayShuffleActions(
-                songs: visible, player: player, playLabel: '播放全部'),
-            const SizedBox(height: SodaLayout.md),
-            Wrap(
-              spacing: SodaLayout.sm,
-              runSpacing: SodaLayout.sm,
-              alignment: centered ? WrapAlignment.center : WrapAlignment.start,
-              children: [
-                if (_canFavorite)
-                  SodaChip(
-                    title: widget.kind == SodaDetailKind.artist
-                        ? (_isFavorite ? '已关注' : '关注')
-                        : (_isFavorite ? '已收藏' : '收藏'),
-                    icon: widget.kind == SodaDetailKind.artist
-                        ? (_isFavorite
-                            ? CupertinoIcons.checkmark_circle_fill
-                            : CupertinoIcons.person_add)
-                        : (_isFavorite
-                            ? CupertinoIcons.heart_fill
-                            : CupertinoIcons.heart),
-                    selected: _isFavorite,
-                    onTap: _toggleFavorite,
+  /// Artist info sheet, opened by the hero i button and
+  /// closed by the glass X or a swipe down: portrait at
+  /// the top melting into a blurred backdrop, then the
+  /// name, genre and biography in white, left aligned.
+  /// Rows with no real data are omitted.
+  void _showArtistInfo(BuildContext context, List<Song> all) {
+    final cover = _heroArtwork?.imageUrl ?? widget.cover;
+    final genre = _heroArtwork?.genre;
+    final bio = _heroArtwork?.bio;
+    final albums = _related.albums.length;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        Widget photo({required double height, bool blurred = false}) {
+          final Widget image;
+          if (cover == null || cover.isEmpty) {
+            image = DecoratedBox(
+              decoration:
+                  BoxDecoration(gradient: context.sodaAccentGradient),
+            );
+          } else if (cover.startsWith('http')) {
+            image = Image.network(
+              sodaCoverUrl(cover)!,
+              fit: BoxFit.cover,
+              alignment: Alignment.topCenter,
+              cacheWidth: 1200,
+              errorBuilder: (_, __, ___) => DecoratedBox(
+                decoration:
+                    BoxDecoration(gradient: context.sodaAccentGradient),
+              ),
+            );
+          } else {
+            image = Image.file(
+              File(cover),
+              fit: BoxFit.cover,
+              alignment: Alignment.topCenter,
+              cacheWidth: 1200,
+              errorBuilder: (_, __, ___) => DecoratedBox(
+                decoration:
+                    BoxDecoration(gradient: context.sodaAccentGradient),
+              ),
+            );
+          }
+          return SizedBox(
+            height: height,
+            width: double.infinity,
+            child: blurred
+                ? ImageFiltered(
+                    imageFilter:
+                        ImageFilter.blur(sigmaX: 60, sigmaY: 60),
+                    child: image,
                   )
-                else if (widget.kind == SodaDetailKind.collection)
-                  SodaChip(
-                    title: '收藏',
-                    icon: CupertinoIcons.heart,
-                    onTap: all.isEmpty ? null : () => _collectAsPlaylist(all),
-                  ),
-                if (widget.kind != SodaDetailKind.collection)
-                  SodaChip(
-                    title: '分享',
-                    icon: CupertinoIcons.share,
-                    onTap: () => _share(all),
-                  ),
-                if (widget.localPlaylist != null)
-                  SodaChip(
-                    title: '重命名',
-                    icon: CupertinoIcons.pencil,
-                    onTap: _renameLocalPlaylist,
-                  ),
-                SodaChip(
-                  title:
-                      _batchRunning ? '下载中 $_batchDone/$_batchTotal' : '批量下载',
-                  icon: CupertinoIcons.arrow_down_circle,
-                  selected: _batchRunning,
-                  onTap: all.isEmpty || _batchRunning
-                      ? null
-                      : () => _downloadAll(all),
-                ),
-                if (_batchRunning)
-                  SodaChip(
-                    title: '取消下载',
-                    icon: CupertinoIcons.xmark_circle,
-                    onTap: () => setState(() => _batchCancel = true),
-                  ),
-                if (widget.localPlaylist != null)
-                  SodaChip(
-                    title: '删除歌单',
-                    icon: CupertinoIcons.trash,
-                    onTap: _confirmDeleteLocalPlaylist,
-                  ),
-              ],
-            ),
-          ],
-        );
+                : image,
+          );
+        }
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(
-          SodaLayout.inset, SodaLayout.sm, SodaLayout.inset, SodaLayout.lg),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(28),
-        child: Stack(
-          children: [
-            Positioned.fill(child: SodaDynamicBackdrop(cover: cover)),
-            Padding(
-              padding: const EdgeInsets.all(SodaLayout.xxl),
-              child: LayoutBuilder(
-                builder: (context, constraints) {
-                  final wide = constraints.maxWidth >= 640;
-                  final side =
-                      wide ? 208.0 : SodaLayout.heroSide(constraints.maxWidth);
-                  final artwork = Container(
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(
-                          circular ? 999 : SodaLayout.heroCoverRadius),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.24),
-                          blurRadius: 24,
-                          offset: const Offset(0, 14),
-                        ),
-                      ],
-                    ),
-                    child: Cover(
-                      url: cover,
-                      size: side,
-                      radius: circular ? 999 : SodaLayout.heroCoverRadius,
-                    ),
-                  );
-                  final text = Column(
-                    crossAxisAlignment: wide
-                        ? CrossAxisAlignment.start
-                        : CrossAxisAlignment.center,
+        return FractionallySizedBox(
+          heightFactor: 0.94,
+          child: ClipRRect(
+            borderRadius:
+                const BorderRadius.vertical(top: Radius.circular(28)),
+            child: Stack(
+              children: [
+                Positioned.fill(
+                  child: Stack(
+                    fit: StackFit.expand,
                     children: [
-                      if (widget.subtitle.isNotEmpty) ...[
-                        Text(
-                          widget.subtitle,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: wide ? TextAlign.start : TextAlign.center,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 0.6,
-                            color: context.sodaAccent,
-                          ),
-                        ),
-                        const SizedBox(height: SodaLayout.xs),
-                      ],
-                      Text(
-                        _title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: wide ? TextAlign.start : TextAlign.center,
-                        style: const TextStyle(
-                          fontSize: 28,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.6,
-                          height: 1.15,
+                      photo(height: double.infinity, blurred: true),
+                      const ColoredBox(color: Color(0x73000000)),
+                    ],
+                  ),
+                ),
+                ListView(
+                  padding: EdgeInsets.zero,
+                  children: [
+                    ShaderMask(
+                      shaderCallback: (rect) => const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        stops: [0, 0.72, 1],
+                        colors: [
+                          Colors.black,
+                          Colors.black,
+                          Colors.transparent
+                        ],
+                      ).createShader(rect),
+                      blendMode: BlendMode.dstIn,
+                      child: photo(height: 430),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 48),
+                      child: Transform.translate(
+                        offset: const Offset(0, -70),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _title,
+                              style: const TextStyle(
+                                fontSize: 34,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                            if (genre != null && genre.isNotEmpty) ...[
+                              const SizedBox(height: 22),
+                              const Text(
+                                '类型',
+                                style: TextStyle(
+                                  fontSize: 15,
+                                  color: Color(0xA6FFFFFF),
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                genre,
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  color: Colors.white,
+                                ),
+                              ),
+                            ],
+                            if (bio != null && bio.isNotEmpty) ...[
+                              const SizedBox(height: 30),
+                              const Text(
+                                '简介',
+                                style: TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Text(
+                                bio,
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  height: 1.55,
+                                  color: Color(0xEBFFFFFF),
+                                ),
+                              ),
+                            ] else ...[
+                              const SizedBox(height: 22),
+                              Text(
+                                [
+                                  '歌曲 ${all.length} 首',
+                                  if (albums > 0) '专辑 $albums 张',
+                                ].join(' · '),
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  color: Color(0xEBFFFFFF),
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 70),
+                          ],
                         ),
                       ),
-                      const SizedBox(height: SodaLayout.md),
-                      metaCapsule(_loading && all.isEmpty
-                          ? '正在整理…'
-                          : soda60SongsMeta(all)),
-                      const SizedBox(height: SodaLayout.lg),
-                      actions(centered: !wide),
-                    ],
-                  );
-                  if (wide) {
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.center,
-                      children: [
-                        artwork,
-                        const SizedBox(width: SodaLayout.xxl),
-                        Expanded(child: text),
-                      ],
-                    );
+                    ),
+                  ],
+                ),
+                Positioned(
+                  top: 16,
+                  left: 16,
+                  child: IconButton(
+                    tooltip: '关闭',
+                    onPressed: () => Navigator.pop(sheetContext),
+                    icon: const Icon(CupertinoIcons.xmark,
+                        size: 20, color: Colors.white),
+                    style: IconButton.styleFrom(
+                      backgroundColor:
+                          Colors.black.withValues(alpha: 0.32),
+                      minimumSize: const Size(44, 44),
+                      side: BorderSide(
+                          color: Colors.white.withValues(alpha: 0.35),
+                          width: 0.5),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Artist hero actions: info, the big white play
+  /// circle, favourite star — centred under the name.
+  Widget _artistHeroActions(
+      BuildContext context, List<Song> all, List<Song> visible,
+      {required bool playingHere}) {
+    Widget glassCircle(IconData icon, String tooltip, VoidCallback onTap) =>
+        IconButton(
+          tooltip: tooltip,
+          onPressed: onTap,
+          icon: Icon(icon, size: 24, color: Colors.white),
+          style: IconButton.styleFrom(
+            backgroundColor: Colors.white.withValues(alpha: 0.16),
+            minimumSize: const Size(56, 56),
+            side: BorderSide(
+                color: Colors.white.withValues(alpha: 0.35), width: 0.5),
+          ),
+        );
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        glassCircle(CupertinoIcons.info, '歌手简介',
+            () => _showArtistInfo(context, all)),
+        const SizedBox(width: 26),
+        IconButton(
+          key: const ValueKey('soda-artist-hero-play'),
+          tooltip: playingHere ? '暂停' : '播放全部',
+          onPressed: visible.isEmpty
+              ? null
+              : () {
+                  if (playingHere) {
+                    player.toggle();
+                  } else {
+                    player.shuffle = false;
+                    player.playQueue(visible, 0, source: 'detail');
                   }
-                  return Column(
-                    children: [
-                      artwork,
-                      const SizedBox(height: SodaLayout.xl),
-                      text,
-                    ],
-                  );
                 },
+          icon: Icon(
+            playingHere ? CupertinoIcons.pause_fill : CupertinoIcons.play_fill,
+            size: 34,
+            color: Colors.black.withValues(alpha: 0.82),
+          ),
+          style: IconButton.styleFrom(
+            backgroundColor: Colors.white,
+            minimumSize: const Size(80, 80),
+            shadowColor: Colors.black.withValues(alpha: 0.35),
+            elevation: 8,
+          ),
+        ),
+        const SizedBox(width: 26),
+        if (_canFavorite)
+          glassCircle(
+            _isFavorite ? CupertinoIcons.star_fill : CupertinoIcons.star,
+            _isFavorite ? '取消关注' : '关注歌手',
+            _toggleFavorite,
+          )
+        else
+          const SizedBox(width: 56, height: 56),
+      ],
+    );
+  }
+
+  /// Latest release as one wide glass card under the
+  /// hero. Only real catalog albums with a publish date
+  /// qualify; grouped fallbacks have neither.
+  Widget _latestAlbumCard(BuildContext context) {
+    final album = soda60LatestAlbum(_related.albums);
+    if (album == null) return const SizedBox.shrink();
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final favourite = store.isFavoriteAlbum(album);
+    final date = soda60ReleaseDateText(album);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+          SodaLayout.inset, SodaLayout.lg, SodaLayout.inset, 0),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(26),
+          color: (dark ? Colors.white : Colors.black)
+              .withValues(alpha: 0.055),
+          border: Border.all(
+            color: scheme.onSurface.withValues(alpha: 0.08),
+            width: 0.5,
+          ),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: SodaPressable(
+                key: const ValueKey('soda-artist-latest-album'),
+                radius: 18,
+                semanticLabel: '最新专辑 ${album.name}',
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => SodaDetailPage.album(
+                        store: store, player: player, album: album),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Cover(url: album.cover, size: 92, radius: 12),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (date != null)
+                            Text(date,
+                                style: TextStyle(
+                                    fontSize: 14,
+                                    color: scheme.onSurfaceVariant)),
+                          const SizedBox(height: 4),
+                          Text(
+                            album.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.w700,
+                                height: 1.3),
+                          ),
+                          if ((album.trackCount ?? 0) > 0) ...[
+                            const SizedBox(height: 4),
+                            Text('${album.trackCount} 首歌曲',
+                                style: TextStyle(
+                                    fontSize: 14,
+                                    color: scheme.onSurfaceVariant)),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton(
+              tooltip: favourite ? '取消收藏专辑' : '收藏专辑',
+              onPressed: () {
+                final now = store.toggleFavoriteAlbum(album);
+                toast(context,
+                    now ? '已收藏「${album.name}」' : '已取消收藏「${album.name}」');
+              },
+              icon: Icon(
+                  favourite ? CupertinoIcons.checkmark : CupertinoIcons.plus,
+                  size: 20),
+              style: IconButton.styleFrom(
+                backgroundColor:
+                    scheme.onSurface.withValues(alpha: 0.08),
+                minimumSize: const Size(44, 44),
               ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  void _openAllSongs(BuildContext context, List<Song> all) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SodaDetailPage(
+          store: store,
+          player: player,
+          title: '全部歌曲',
+          subtitle: _title,
+          cover: widget.cover,
+          kind: SodaDetailKind.collection,
+          initialSongs: all,
+        ),
+      ),
+    );
+  }
+
+  /// "歌曲排行 >" header; tapping opens every song.
+  Widget _rankingHeader(BuildContext context, List<Song> all) {
+    final scheme = Theme.of(context).colorScheme;
+    return SodaPressable(
+      key: const ValueKey('soda-artist-ranking-header'),
+      radius: 12,
+      semanticLabel: '歌曲排行，打开全部歌曲',
+      onTap: all.length > 10 ? () => _openAllSongs(context, all) : null,
+      child: Row(
+        children: [
+          const Text(
+            '歌曲排行',
+            style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.5),
+          ),
+          const SizedBox(width: 6),
+          Icon(CupertinoIcons.chevron_right,
+              size: 20, color: scheme.onSurfaceVariant),
+          const Spacer(),
+        ],
+      ),
+    );
+  }
+
+  /// Ellipsis menu closing a ranking row.
+  Widget _rowMenu(BuildContext context, Song song) {
+    return PopupMenuButton<String>(
+      tooltip: '${song.name} 的更多操作',
+      icon: const Icon(CupertinoIcons.ellipsis, size: 20),
+      onSelected: (v) async {
+        if (v == 'like') {
+          store.toggleLiked(song);
+        } else if (v == 'next') {
+          player.playNext([song]);
+          toast(context, '已设为下一首播放');
+        } else if (v == 'download') {
+          final error = await player.downloadSong(song);
+          if (context.mounted) {
+            toast(context, error == null ? '已下载' : '下载失败');
+          }
+        }
+      },
+      itemBuilder: (context) => [
+        PopupMenuItem(
+            value: 'like',
+            child: Text(store.isLiked(song) ? '取消喜欢' : '我喜欢')),
+        const PopupMenuItem(value: 'next', child: Text('下一首播放')),
+        const PopupMenuItem(value: 'download', child: Text('下载')),
+      ],
+    );
+  }
+
+  /// All-songs entry inside the hot-singles section: one quiet
+  /// full-width pill under the list that opens the whole
+  /// catalogue on its own page.
+  Widget _allSongsEntry(BuildContext context, List<Song> all) {
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final label = '全部歌曲 · 共 ${all.length} 首';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+          SodaLayout.inset, SodaLayout.md, SodaLayout.inset, SodaLayout.xs),
+      child: SodaPressable(
+        key: const ValueKey('soda-artist-all-songs-toggle'),
+        radius: 999,
+        semanticLabel: label,
+        onTap: () => _openAllSongs(context, all),
+        child: Container(
+          constraints:
+              const BoxConstraints(minHeight: SodaLayout.touchTarget + 4),
+          padding: const EdgeInsets.symmetric(
+              horizontal: SodaLayout.lg, vertical: SodaLayout.md),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: (dark ? Colors.white : Colors.black)
+                .withValues(alpha: 0.055),
+            border: Border.all(
+              color: scheme.onSurface.withValues(alpha: 0.08),
+              width: 0.5,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                CupertinoIcons.music_note_list,
+                size: 17,
+                color: context.sodaAccent,
+              ),
+              const SizedBox(width: SodaLayout.sm),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              const SizedBox(width: SodaLayout.xs),
+              Icon(
+                CupertinoIcons.chevron_right,
+                size: 15,
+                color: scheme.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Floating chrome over the full-bleed hero: a glass back
+  /// button always, the title pill once the hero title has
+  /// scrolled away, and playlist deletion for local playlists.
+  // No top bar: only the floating glass icons over the
+  // artwork, at any scroll position.
+  Widget _floatingBar(BuildContext context) {
+    Widget glassCircle({
+      required IconData icon,
+      required String tooltip,
+      required VoidCallback onPressed,
+    }) =>
+        IconButton(
+          tooltip: tooltip,
+          onPressed: onPressed,
+          icon: Icon(icon, size: 20, color: Colors.white),
+          style: IconButton.styleFrom(
+            backgroundColor: Colors.black.withValues(alpha: 0.32),
+            minimumSize: const Size(42, 42),
+            side: BorderSide(
+                color: Colors.white.withValues(alpha: 0.22), width: 0.5),
+          ),
+        );
+    return Positioned(
+      top: 0,
+      left: 0,
+      right: 0,
+      child: SafeArea(
+        bottom: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+          child: Row(
+            children: [
+              BackButton(
+                color: Colors.white,
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.black.withValues(alpha: 0.32),
+                  minimumSize: const Size(42, 42),
+                  side: BorderSide(
+                      color: Colors.white.withValues(alpha: 0.22),
+                      width: 0.5),
+                ),
+              ),
+              const Spacer(),
+              if (widget.localPlaylist != null)
+                glassCircle(
+                  icon: CupertinoIcons.trash,
+                  tooltip: '删除歌单',
+                  onPressed: _confirmDeleteLocalPlaylist,
+                )
+              else if (widget.kind == SodaDetailKind.artist)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    glassCircle(
+                      icon: CupertinoIcons.search,
+                      tooltip: _showSearch ? '关闭列表搜索' : '在列表里搜索',
+                      onPressed: () => setState(() {
+                        _showSearch = !_showSearch;
+                        if (!_showSearch) {
+                          _query = '';
+                          _searchController.clear();
+                        }
+                      }),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(999),
+                        color: Colors.black.withValues(alpha: 0.32),
+                        border: Border.all(
+                            color: Colors.white.withValues(alpha: 0.22),
+                            width: 0.5),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: '分享',
+                            onPressed: () => _share(_allSongs),
+                            icon: const Icon(CupertinoIcons.share,
+                                size: 20, color: Colors.white),
+                          ),
+                          PopupMenuButton<String>(
+                            tooltip: '更多',
+                            icon: const Icon(CupertinoIcons.ellipsis,
+                                size: 20, color: Colors.white),
+                            onSelected: (v) {
+                              if (v == 'shuffle') {
+                                final songs = _allSongs;
+                                if (songs.isEmpty) return;
+                                player.shuffle = true;
+                                final pick = [...songs]..shuffle();
+                                player.playQueue(pick, 0,
+                                    source: 'detail');
+                              } else if (v == 'download') {
+                                _downloadAll(_allSongs);
+                              }
+                            },
+                            itemBuilder: (context) => [
+                              const PopupMenuItem(
+                                  value: 'shuffle', child: Text('随机播放')),
+                              PopupMenuItem(
+                                  value: 'download',
+                                  child: Text(_batchRunning
+                                      ? '下载中 $_batchDone/$_batchTotal'
+                                      : '批量下载全部')),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              else
+                const SizedBox(width: 42),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Immersive detail hero: the artwork itself fills the top
+  /// of the page edge to edge, title and actions sit on it
+  /// over a bottom gradient that melts into the page surface,
+  /// and the artwork parallaxes (and stretches on overscroll)
+  /// as the list scrolls under it.
+  Widget _hero(BuildContext context, List<Song> all, List<Song> visible,
+      {bool filtering = false}) {
+    final cover = _heroArtwork?.imageUrl ??
+        widget.cover ??
+        all
+            .map((s) => s.cover)
+            .firstWhere((c) => c != null && c.isNotEmpty, orElse: () => null);
+    final playingHere = player.playing &&
+        player.current != null &&
+        all.any((song) => song.id == player.current!.id);
+
+    Widget metaCapsule(String text) => Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            color: Colors.white.withValues(alpha: 0.18),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: 0.28),
+              width: 0.5,
+            ),
+          ),
+          child: Text(
+            text,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              fontFeatures: [FontFeature.tabularFigures()],
+              color: Colors.white,
+            ),
+          ),
+        );
+
+    Widget chipRow({required bool centered}) => Wrap(
+          spacing: SodaLayout.sm,
+          runSpacing: SodaLayout.sm,
+          alignment: centered ? WrapAlignment.center : WrapAlignment.start,
+          children: [
+            if (_canFavorite)
+              SodaChip(
+                title: widget.kind == SodaDetailKind.artist
+                    ? (_isFavorite ? '已关注' : '关注')
+                    : (_isFavorite ? '已收藏' : '收藏'),
+                icon: widget.kind == SodaDetailKind.artist
+                    ? (_isFavorite
+                        ? CupertinoIcons.checkmark_circle_fill
+                        : CupertinoIcons.person_add)
+                    : (_isFavorite
+                        ? CupertinoIcons.heart_fill
+                        : CupertinoIcons.heart),
+                selected: _isFavorite,
+                onTap: _toggleFavorite,
+              )
+            else if (widget.kind == SodaDetailKind.collection)
+              SodaChip(
+                title: '收藏',
+                icon: CupertinoIcons.heart,
+                onTap: all.isEmpty ? null : () => _collectAsPlaylist(all),
+              ),
+            if (widget.kind != SodaDetailKind.collection)
+              SodaChip(
+                title: '分享',
+                icon: CupertinoIcons.share,
+                onTap: () => _share(all),
+              ),
+            if (widget.localPlaylist != null)
+              SodaChip(
+                title: '重命名',
+                icon: CupertinoIcons.pencil,
+                onTap: _renameLocalPlaylist,
+              ),
+            SodaChip(
+              title: _batchRunning ? '下载中 $_batchDone/$_batchTotal' : '批量下载',
+              icon: CupertinoIcons.arrow_down_circle,
+              selected: _batchRunning,
+              onTap:
+                  all.isEmpty || _batchRunning ? null : () => _downloadAll(all),
+            ),
+            if (_batchRunning)
+              SodaChip(
+                title: '取消下载',
+                icon: CupertinoIcons.xmark_circle,
+                onTap: () => setState(() => _batchCancel = true),
+              ),
+            if (widget.localPlaylist != null)
+              SodaChip(
+                title: '删除歌单',
+                icon: CupertinoIcons.trash,
+                onTap: _confirmDeleteLocalPlaylist,
+              ),
+          ],
+        );
+
+    Widget artworkLayer(double width, double height) {
+      final Widget image;
+      if (cover == null || cover.isEmpty) {
+        image = DecoratedBox(
+          decoration: BoxDecoration(gradient: context.sodaAccentGradient),
+          child: Center(
+            child: Icon(
+              widget.kind == SodaDetailKind.artist
+                  ? CupertinoIcons.person_fill
+                  : CupertinoIcons.music_note,
+              size: 96,
+              color: Colors.white.withValues(alpha: 0.85),
+            ),
+          ),
+        );
+      } else if (cover.startsWith('http')) {
+        image = Image.network(
+          sodaCoverUrl(cover)!,
+          fit: BoxFit.cover,
+          alignment: Alignment.topCenter,
+          cacheWidth: 1200,
+          errorBuilder: (_, __, ___) => DecoratedBox(
+            decoration: BoxDecoration(gradient: context.sodaAccentGradient),
+          ),
+        );
+      } else {
+        image = Image.file(
+          File(cover),
+          fit: BoxFit.cover,
+          alignment: Alignment.topCenter,
+          cacheWidth: 1200,
+          errorBuilder: (_, __, ___) => DecoratedBox(
+            decoration: BoxDecoration(gradient: context.sodaAccentGradient),
+          ),
+        );
+      }
+      return ValueListenableBuilder<double>(
+        valueListenable: _scrollOffset,
+        builder: (context, offset, child) {
+          // Parallax on the way up, stretch on overscroll:
+          // the picture stays glued to the top edge either way.
+          final stretch = offset < 0 ? 1 + (-offset) / height : 1.0;
+          final dy = offset > 0 ? offset * 0.35 : 0.0;
+          return Transform.translate(
+            offset: Offset(0, dy),
+            child: Transform.scale(
+              scale: stretch,
+              alignment: Alignment.topCenter,
+              child: child,
+            ),
+          );
+        },
+        child: SizedBox(width: width, height: height, child: image),
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final wide = width >= 640;
+        final height = wide
+            ? (width * 0.52).clamp(460.0, 600.0)
+            : max(width * 1.18, 500.0);
+        final align =
+            wide ? CrossAxisAlignment.start : CrossAxisAlignment.center;
+        final textAlign = wide ? TextAlign.start : TextAlign.center;
+        const shadow = [
+          Shadow(
+              color: Color(0xA6000000), blurRadius: 12, offset: Offset(0, 2)),
+        ];
+        return SizedBox(
+          height: height,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Tapping the artwork plays / pauses the collection.
+              SodaPressable(
+                key: const ValueKey('soda-detail-hero-artwork'),
+                radius: 0,
+                semanticLabel: playingHere ? '暂停' : '播放全部',
+                onTap: visible.isEmpty
+                    ? null
+                    : () {
+                        if (playingHere) {
+                          player.toggle();
+                        } else {
+                          player.shuffle = false;
+                          player.playQueue(visible, 0, source: 'detail');
+                        }
+                      },
+                child: ClipRect(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      artworkLayer(width, height),
+                      if (_heroArtwork?.videoUrl != null &&
+                          !Platform.isWindows &&
+                          !MediaQuery.disableAnimationsOf(context))
+                        _ArtistMotionVideo(url: _heroArtwork!.videoUrl!),
+                    ],
+                  ),
+                ),
+              ),
+              // Top shade keeps the floating chrome readable;
+              // the bottom gradient carries the title and
+              // melts the picture into the page surface.
+              IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: 0.42),
+                        Colors.transparent,
+                        Colors.transparent,
+                        Colors.black.withValues(alpha: 0.60),
+                        // Melt into the page background itself,
+                        // not the card colour: the search bar
+                        // below sits on the background, and a
+                        // card-coloured band showed as a seam.
+                        context.sodaPalette.background,
+                      ],
+                      stops: const [0, 0.22, 0.45, 0.82, 1],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                      wide ? 40 : SodaLayout.inset,
+                      0,
+                      wide ? 40 : SodaLayout.inset,
+                      SodaLayout.xl,
+                    ),
+                    child: Align(
+                      alignment:
+                          wide ? Alignment.bottomLeft : Alignment.bottomCenter,
+                      child: ConstrainedBox(
+                        constraints:
+                            BoxConstraints(maxWidth: wide ? 760 : width),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: align,
+                          children: [
+                            if (widget.kind != SodaDetailKind.artist &&
+                                widget.subtitle.isNotEmpty) ...[
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (widget.kind == SodaDetailKind.artist) ...[
+                                    Cover(url: cover, size: 28, radius: 999),
+                                    const SizedBox(width: 8),
+                                  ],
+                                  Flexible(
+                                    child: Text(
+                                      widget.subtitle,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      textAlign: textAlign,
+                                      style: const TextStyle(
+                                        fontSize: 15,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: 0.4,
+                                        color: Colors.white,
+                                        shadows: shadow,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: SodaLayout.xs),
+                            ],
+                            Text(
+                              _title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: textAlign,
+                              style: TextStyle(
+                                fontSize: widget.kind ==
+                                        SodaDetailKind.artist
+                                    ? (wide ? 52 : 40)
+                                    : (wide ? 46 : 34),
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -1,
+                                height: 1.08,
+                                color: Colors.white,
+                                shadows: shadow,
+                              ),
+                            ),
+                            if (widget.kind !=
+                                SodaDetailKind.artist) ...[
+                            const SizedBox(height: SodaLayout.md),
+                            Wrap(
+                              spacing: SodaLayout.sm,
+                              runSpacing: SodaLayout.sm,
+                              alignment: wide
+                                  ? WrapAlignment.start
+                                  : WrapAlignment.center,
+                              children: [
+                                metaCapsule(_loading && all.isEmpty
+                                    ? '正在整理…'
+                                    : soda60SongsMeta(all)),
+                                if (widget.album?.year != null)
+                                  metaCapsule('${widget.album!.year} 年'),
+                                if (widget.album != null)
+                                  metaCapsule(widget.album!.isEpOrSingle
+                                      ? 'EP 与单曲'
+                                      : '专辑'),
+                              ],
+                            ),
+                            const SizedBox(height: SodaLayout.lg),
+                            // Playing acts on the shown (filtered /
+                            // sorted) list; the label says so while
+                            // a search is on instead of promising
+                            // the whole collection.
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 520),
+                              child: PlayShuffleActions(
+                                  songs: visible,
+                                  player: player,
+                                  playLabel: filtering ? '播放筛选结果' : '播放全部'),
+                            ),
+                            const SizedBox(height: SodaLayout.md),
+                            chipRow(centered: !wide),
+                            ] else ...[
+                              const SizedBox(height: SodaLayout.lg),
+                              _artistHeroActions(context, all, visible,
+                                  playingHere: playingHere),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 
@@ -1385,6 +2180,7 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
                         onPressed: () {
                           _searchController.clear();
                           setState(() => _query = '');
+                          _searchFocus.requestFocus();
                         },
                       ),
                 filled: true,
@@ -1452,18 +2248,19 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
     );
   }
 
-  CoverFlowLibraryItem _albumItem(AlbumItem album) => CoverFlowLibraryItem(
+  SodaShelfItem _albumItem(AlbumItem album) => SodaShelfItem(
         title: album.name,
         subtitle: [
           if (album.artist.isNotEmpty) album.artist,
           if (album.year != null) '${album.year}',
         ].join(' · '),
         cover: album.cover,
-        badge: album.isEpOrSingle ? 'EP·单曲' : '专辑',
+        badge: album.isEpOrSingle ? 'EP 与单曲' : '专辑',
         album: album,
       );
 
-  List<Widget> _shelves(BuildContext context, List<Song> all) {
+  List<Widget> _shelves(BuildContext context, List<Song> all,
+      {double sidePad = 0}) {
     final shelves = <Widget>[];
     if (widget.kind == SodaDetailKind.artist) {
       if (_related.albums.isNotEmpty) {
@@ -1489,34 +2286,27 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
           final items = [for (final album in eps) _albumItem(album)];
           shelves.add(_shelf(
             context,
-            title: 'EP·单曲',
+            title: 'EP 与单曲',
             subtitle: '横着滑，点一张打开',
             itemCount: items.length,
             itemBuilder: (context, i) => _albumCard(context, items[i]),
           ));
         }
-      } else {
+      } else if (!_relatedLoading) {
+        // Only once the catalog shelf has settled empty:
+        // showing the grouped fallback first and swapping
+        // it out when related albums land made the shelf
+        // flicker and the scroll position jump.
         final albumItems = soda60AlbumGroups(all);
         if (albumItems.isNotEmpty) {
           shelves.add(_shelf(
             context,
             title: '专辑',
-            subtitle: '按热门歌曲里的专辑整理，横着滑点一张打开',
+            subtitle: '按歌曲排行里的专辑整理，横着滑点一张打开',
             itemCount: albumItems.length,
             itemBuilder: (context, i) => _albumCard(context, albumItems[i]),
           ));
         }
-      }
-      if (_related.artists.isNotEmpty) {
-        shelves.add(_shelf(
-          context,
-          title: '相似歌手',
-          subtitle: '同名与相近歌手',
-          itemCount: _related.artists.length,
-          height: 148,
-          itemBuilder: (context, i) =>
-              _artistCard(context, _related.artists[i]),
-        ));
       }
     }
     if (widget.kind == SodaDetailKind.album && _related.albums.isNotEmpty) {
@@ -1540,7 +2330,7 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
           final item = _related.playlists[i];
           return _albumCard(
             context,
-            CoverFlowLibraryItem(
+            SodaShelfItem(
               title: item.name,
               subtitle: item.count > 0 ? '歌单 · ${item.count} 首' : '歌单',
               cover: item.cover,
@@ -1551,7 +2341,14 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
         },
       ));
     }
-    return shelves;
+    if (sidePad <= 0) return shelves;
+    return [
+      for (final shelf in shelves)
+        SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: sidePad),
+          sliver: shelf,
+        ),
+    ];
   }
 
   Widget _shelf(
@@ -1574,7 +2371,12 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
             ),
             const SizedBox(height: SodaLayout.md),
             SizedBox(
-              height: height,
+              // Card text grows with the system text scale;
+              // a fixed shelf height clipped it.
+              height: height +
+                  (MediaQuery.textScalerOf(context).scale(14) - 14)
+                          .clamp(0, 28) *
+                      2,
               child: ListView.builder(
                 scrollDirection: Axis.horizontal,
                 padding:
@@ -1589,30 +2391,33 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
     );
   }
 
-  Widget _albumCard(BuildContext context, CoverFlowLibraryItem item) {
+  Widget _albumCard(BuildContext context, SodaShelfItem item) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(right: SodaLayout.md),
       child: SodaPressable(
         radius: SodaLayout.cardRadius,
         semanticLabel: '${item.title}，${item.subtitle}',
-        onTap: () => soda60OpenLibraryItem(context,
+        onTap: () => soda60OpenShelfItem(context,
             store: store, player: player, item: item),
         child: SizedBox(
           width: 136,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Cover(url: item.cover, size: 136, radius: 16),
-              const SizedBox(height: SodaLayout.sm),
+              Cover(url: item.cover, size: 136, radius: 18),
+              const SizedBox(height: 10),
               Text(
                 item.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style:
-                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+                style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: -0.2,
+                    height: 1.3),
               ),
-              const SizedBox(height: 2),
+              const SizedBox(height: 3),
               Text(
                 item.subtitle.isEmpty ? '专辑' : item.subtitle,
                 maxLines: 1,
@@ -1626,33 +2431,58 @@ class _SodaDetailPageState extends State<SodaDetailPage> {
     );
   }
 
-  Widget _artistCard(BuildContext context, ArtistItem artist) {
-    return Padding(
-      padding: const EdgeInsets.only(right: SodaLayout.md),
-      child: SodaPressable(
-        radius: SodaLayout.cardRadius,
-        semanticLabel: artist.name,
-        onTap: () => Navigator.of(context).push(MaterialPageRoute(
-            builder: (_) => SodaDetailPage.artist(
-                store: store, player: player, artist: artist))),
-        child: SizedBox(
-          width: 104,
-          child: Column(
-            children: [
-              Cover(url: artist.cover, size: 92, radius: 999),
-              const SizedBox(height: SodaLayout.sm),
-              Text(
-                artist.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style:
-                    const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-              ),
-              const Text('歌手', style: TextStyle(fontSize: 12)),
-            ],
-          ),
-        ),
+}
+
+
+/// Silent looping motion artwork over the still hero.
+/// Android only in practice: Windows has no video plugin
+/// registered, so the caller keeps the still there.
+class _ArtistMotionVideo extends StatefulWidget {
+  const _ArtistMotionVideo({required this.url});
+  final String url;
+  @override
+  State<_ArtistMotionVideo> createState() => _ArtistMotionVideoState();
+}
+
+class _ArtistMotionVideoState extends State<_ArtistMotionVideo> {
+  VideoPlayerController? _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    final controller =
+        VideoPlayerController.networkUrl(Uri.parse(widget.url));
+    _controller = controller;
+    controller.initialize().then((_) async {
+      if (!mounted) return;
+      await controller.setVolume(0);
+      await controller.setLooping(true);
+      await controller.play();
+      if (mounted) setState(() {});
+    }).catchError((_) {
+      // Stream failed: the still underneath stays.
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) {
+      return const SizedBox.shrink();
+    }
+    return FittedBox(
+      fit: BoxFit.cover,
+      clipBehavior: Clip.hardEdge,
+      child: SizedBox(
+        width: controller.value.size.width,
+        height: controller.value.size.height,
+        child: VideoPlayer(controller),
       ),
     );
   }

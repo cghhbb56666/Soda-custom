@@ -496,10 +496,31 @@ class SodaBackground extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // Material (not ColoredBox) so ListTiles keep their ink splashes.
+    final palette = context.sodaPalette;
+    // A whisper of the theme accent at the top of the page,
+    // settling into the plain background: depth without a
+    // wallpaper, and it only ever follows the chosen theme.
+    // Material (not ColoredBox) so ListTiles keep their ink
+    // splashes.
     return Material(
-      color: context.sodaPalette.background,
-      child: child,
+      color: palette.background,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              Color.lerp(palette.background, palette.accent,
+                  palette.dark ? 0.10 : 0.07)!,
+              palette.background,
+              Color.lerp(palette.background, palette.text,
+                  palette.dark ? 0.05 : 0.025)!,
+            ],
+            stops: const [0, 0.42, 1],
+          ),
+        ),
+        child: child,
+      ),
     );
   }
 }
@@ -876,10 +897,11 @@ class _CustomThemePageState extends State<CustomThemePage> {
     }
 
     return Scaffold(
+      // No top bar title: only the back icon floats.
       appBar: AppBar(
-        title: const Text('自定义主题'),
         backgroundColor: Colors.transparent,
         elevation: 0,
+        scrolledUnderElevation: 0,
       ),
       body: SodaBackground(
         child: SafeArea(

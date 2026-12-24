@@ -520,6 +520,7 @@ struct LyricsView: View {
     var onControlsVisibility: (Bool) -> Void = { _ in }
 
     @State private var browsing = false
+    @State private var isVisible = false
     @State private var resumeTask: Task<Void, Never>?
     @State private var seekClearTask: Task<Void, Never>?
     @State private var seekTarget: Int?
@@ -559,7 +560,8 @@ struct LyricsView: View {
                         Color.clear.frame(height: viewport.size.height * anchor.y)
                         ForEach(Array(player.lyrics.lines.enumerated()), id: \.element.id) { index, line in
                             if let interlude = player.lyrics.interludeBefore(lineAt: index) {
-                                LyricInterludeRow(interlude: interlude, tint: tint)
+                                LyricInterludeRow(interlude: interlude, tint: tint,
+                                                   presentation: presentation)
                             }
                             lyricRow(index: index, line: line, fontSize: fontSize)
                                 .id(line.id)
@@ -567,6 +569,9 @@ struct LyricsView: View {
                         Color.clear.frame(height: viewport.size.height * (1 - anchor.y))
                     }
                     .frame(maxWidth: .infinity, alignment: presentation.centered ? .center : .leading)
+                    .animation(reduceMotion ? nil
+                               : .easeInOut(duration: 0.38),
+                               value: presentation)
                     .background {
                         // A background receives only unclaimed taps,
                         // which toggle the controls. Lyric buttons
@@ -582,13 +587,16 @@ struct LyricsView: View {
                 .mask { lyricsViewportMask(height: viewport.size.height) }
                 .simultaneousGesture(browseGesture)
                 .onAppear {
+                    isVisible = true
                     DispatchQueue.main.async {
+                        guard isVisible else { return }
                         follow(activeIndex, proxy: proxy, animated: false)
                     }
                     // Lazy rows estimate heights first; settle once
                     // real heights land so the active line is centred.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        if !browsing { follow(activeIndex, proxy: proxy, animated: false) }
+                        guard isVisible, !browsing else { return }
+                        follow(activeIndex, proxy: proxy, animated: false)
                     }
                 }
                 .onChange(of: activeIndex) { index in
@@ -605,7 +613,19 @@ struct LyricsView: View {
                     // even when the new sheet happens to have the
                     // same line count as the old one.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        if !browsing { follow(activeIndex, proxy: proxy, animated: false) }
+                        guard isVisible, !browsing else { return }
+                        follow(activeIndex, proxy: proxy, animated: false)
+                    }
+                }
+                .onChange(of: presentation) { _ in
+                    // Style switch: spacing, anchor and font
+                    // scale all change under the reader; settle
+                    // back on the sung line with animation
+                    // instead of leaving the column stranded.
+                    guard isVisible, !browsing else { return }
+                    DispatchQueue.main.async {
+                        guard isVisible, !browsing else { return }
+                        follow(activeIndex, proxy: proxy, animated: true)
                     }
                 }
                 .onChange(of: browsing) { isBrowsing in
@@ -624,14 +644,47 @@ struct LyricsView: View {
                     resumeTask?.cancel()
                     seekClearTask?.cancel()
                     DispatchQueue.main.async {
+                        guard isVisible else { return }
                         follow(activeIndex, proxy: proxy, animated: false)
                     }
                 }
                 .onDisappear {
+                    isVisible = false
                     resumeTask?.cancel()
                     seekClearTask?.cancel()
                     browsing = false
                 }
+                .overlay(alignment: .bottomTrailing) {
+                    if browsing {
+                        Button {
+                            resumeTask?.cancel()
+                            browsing = false
+                            follow(activeIndex, proxy: proxy,
+                                   animated: true)
+                        } label: {
+                            Label("回到当前歌词",
+                                  systemImage: "location.fill")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                                .background(.ultraThinMaterial,
+                                            in: Capsule())
+                                .overlay(Capsule().strokeBorder(
+                                    .white.opacity(0.25),
+                                    lineWidth: 0.5))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, bottomOverlayHeight + 16)
+                        .transition(.move(edge: .bottom)
+                            .combined(with: .opacity))
+                        .accessibilityLabel("回到当前播放歌词")
+                    }
+                }
+                .animation(reduceMotion ? nil
+                           : .spring(response: 0.38,
+                                     dampingFraction: 0.86),
+                           value: browsing)
             }
         }
         .sheet(item: Binding(
@@ -898,6 +951,10 @@ private struct LyricInterludeRow: View {
     @EnvironmentObject var player: Player
     let interlude: SodaLyricInterlude
     var tint: Color = .white
+    var presentation: LyricsPresentationStyle = .classic
+    private var rowAlignment: Alignment {
+        presentation.centered ? .center : .leading
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1.0)) { _ in
@@ -906,22 +963,55 @@ private struct LyricInterludeRow: View {
             let remaining = max(0, interlude.end - now)
             let progress = isCurrent
                 ? min(max((now - interlude.start) / interlude.duration, 0), 1) : 0
-            HStack(spacing: 8) {
-                HStack(spacing: 3) {
-                    ForEach(0..<3, id: \.self) { dot in
-                        Circle()
+            HStack(spacing: presentation == .vinyl ? 10 : 8) {
+                if presentation == .poster {
+                    Text(String(format: "%d:%02d", Int(interlude.start) / 60,
+                                Int(interlude.start) % 60))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(tint.opacity(0.55))
+                }
+                if presentation == .turntable {
+                    Capsule()
+                        .fill(tint.opacity(0.35))
+                        .frame(width: 2, height: 22)
+                } else if presentation == .vinyl {
+                    ZStack {
+                        Circle().strokeBorder(tint.opacity(0.55), lineWidth: 1)
+                        Circle().fill(tint.opacity(isCurrent ? 0.9 : 0.35))
                             .frame(width: 5, height: 5)
-                            .foregroundStyle(tint.opacity(
-                                progress > Double(dot) / 3 ? (isCurrent ? 0.9 : 0.5) : 0.3))
+                    }
+                    .frame(width: 20, height: 20)
+                } else {
+                    HStack(spacing: 3) {
+                        ForEach(0..<3, id: \.self) { dot in
+                            Circle()
+                                .frame(width: 5, height: 5)
+                                .foregroundStyle(tint.opacity(
+                                    progress > Double(dot) / 3
+                                        ? (isCurrent ? 0.9 : 0.5) : 0.3))
+                        }
                     }
                 }
                 Text(interlude.isPrelude ? "前奏" : "间奏")
+                if presentation == .karaoke {
+                    Spacer(minLength: 4)
+                    Text(isCurrent ? "即将开始" : "等待演唱")
+                }
                 Text(isCurrent ? "\(Int(ceil(remaining)))s" : "\(Int(interlude.duration))s")
                     .monospacedDigit()
             }
             .font(.caption.weight(.medium))
-            .foregroundStyle(tint.opacity(isCurrent ? 0.65 : 0.35))
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(tint.opacity(isCurrent ? 0.72 : 0.42))
+            .padding(.horizontal, presentation == .glass ? 12 : 0)
+            .padding(.vertical, presentation == .glass ? 9 : 5)
+            .frame(maxWidth: .infinity, alignment: rowAlignment)
+            .background {
+                if presentation == .glass {
+                    Capsule().fill(Color.white.opacity(isCurrent ? 0.12 : 0.05))
+                } else if presentation == .vinyl {
+                    Capsule().strokeBorder(tint.opacity(0.18), lineWidth: 0.7)
+                }
+            }
         }
     }
 }

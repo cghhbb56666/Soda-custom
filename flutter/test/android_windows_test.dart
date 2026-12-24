@@ -49,7 +49,46 @@ void main() {
     restored.dispose();
   });
 
-  test('build number is 148', () {
-    expect(sodaBuild, 153);
+  test('build number is 175', () {
+    expect(sodaBuild, 175);
+  });
+
+  test('http cover urls upgrade to https for Android', () {
+    expect(sodaCoverUrl('http://p2.music.126.net/a/b.jpg'),
+        'https://p2.music.126.net/a/b.jpg');
+    expect(sodaCoverUrl('https://y.gtimg.cn/a.jpg'),
+        'https://y.gtimg.cn/a.jpg');
+    expect(sodaCoverUrl(null), isNull);
+    expect(sodaCoverUrl(''), '');
+    expect(sodaCoverUrl('/local/cover.jpg'), '/local/cover.jpg');
+  });
+
+  test('artist hero artwork parse prefers square motion', () {
+    final parsed = AppleArtistArtwork.parse({
+      'name': '歌手',
+      'artwork': {'url': 'https://img.example/a/{w}x{h}bb.jpg'},
+      'editorialArtwork': {
+        'centeredFullscreenBackground': {
+          'url': 'https://img.example/tall/{w}x{h}sr.jpg'
+        },
+      },
+      'editorialVideo': {
+        'motionArtistSquare1x1': {
+          'video': 'https://video.example/square.m3u8'
+        },
+        'motionArtistFullscreen16x9': {
+          'video': 'https://video.example/wide.m3u8'
+        },
+      },
+    });
+    expect(parsed?.videoUrl, 'https://video.example/square.m3u8');
+    expect(parsed?.imageUrl, 'https://img.example/tall/1200x1200sr.jpg');
+    expect(AppleArtistArtwork.parse({}), isNull);
+    final info = AppleArtistArtwork.parse({
+      'genreNames': ['粤语流行'],
+      'editorialNotes': {'standard': '第一段。\n<br />\n第二段<b>加粗</b>。'},
+    });
+    expect(info?.genre, '粤语流行');
+    expect(info?.bio, '第一段。\n\n第二段加粗。');
   });
 }

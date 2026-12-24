@@ -616,6 +616,7 @@ struct SodaNowView: View {
         .navigationBarTitleDisplayMode(.inline)
         .fullScreenCover(isPresented: $showPlayer) {
             PlayerView()
+                .sodaClearPresentationBackground()
                 .environmentObject(player)
                 .environmentObject(library)
                 .modifier(PlayerPresentationBackground())
@@ -759,11 +760,6 @@ struct SodaNowView: View {
                     SodaQuickAction(title: "Soda 电台", detail: "一直播下去",
                                     icon: "dot.radiowaves.left.and.right",
                                     emphasized: true)
-                        .contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                NavigationLink { CoverFlowView() } label: {
-                    SodaQuickAction(title: "Cover Flow", detail: "翻封面找歌",
-                                    icon: "rectangle.stack.fill")
                         .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 NavigationLink { SodaDNAView() } label: {
