@@ -378,6 +378,7 @@ struct CodaCardsSection: View {
             return
         }
         let sourceByID = aggregateSourceByID
+        let feedback = feedbackStore.feedback
         busyCard = "aggregate-roam"
         Task {
             // build177: 先到先播。原来等全部平台拉完、交错完
@@ -397,7 +398,7 @@ struct CodaCardsSection: View {
                     batch.append(song)
                 }
                 // 不喜欢的歌不进聚合漫游（设置页可清除记录）。
-                return feedbackStore.feedback.filterSongs(batch, now: Date())
+                return feedback.filterSongs(batch, now: Date())
             }
             await withTaskGroup(of: [Song].self) { group in
                 for platform in platforms {
