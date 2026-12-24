@@ -5,7 +5,11 @@ on:
   workflow_dispatch:
 jobs:
   ipa:
-    runs-on: macos-26-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Build unsigned app
@@ -28,7 +32,7 @@ jobs:
           cat Soda.ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: Soda-0.1.0-build179
+          name: Soda-0.1.0-build179-${{ matrix.runner }}
           path: |
             Soda.ipa
             Soda.ipa.sha256
