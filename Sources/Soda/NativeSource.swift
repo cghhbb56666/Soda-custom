@@ -696,8 +696,12 @@ struct NativeSourceProvider {
             }
             }
         } catch {
-            // 平台插件 + Soda 原生线都拿不到：音源插件（如映匣）兜底解析，
-            // 还拿不到才把原来的失败抛出去。
+            // 平台插件 + Soda 原生线都拿不到：先 LX 音源，再音源
+            // 插件（如映匣）兜底解析，还拿不到才抛原失败。
+            if let lx = await LXSourceStore.shared.resolve(song: song) {
+                return ResolvedStream(url: lx.0, source: "lx",
+                                      actualToken: lx.1)
+            }
             if let source = await SodaPluginRegistry.shared.audioSourceURL(for: song) {
                 return ResolvedStream(url: source.0, source: "audio-source-plugin",
                                       actualToken: source.1)

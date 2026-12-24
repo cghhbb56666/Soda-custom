@@ -249,6 +249,7 @@ final class Player: ObservableObject {
         case "local": return "本地"
         case "plugin": return song.platform.displayName
         case "audio-source-plugin": return "音源插件"
+        case "lx": return song.platform.displayName
         case "qq-vkey", "qq-public": return Platform.qq.displayName
         case "qishui": return Platform.qishui.displayName
         case "migu": return Platform.migu.displayName

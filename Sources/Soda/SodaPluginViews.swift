@@ -983,8 +983,11 @@ struct PluginPlaylistPage: View {
 
 struct SodaPluginPage: View {
     @ObservedObject private var registry = SodaPluginRegistry.shared
+    @ObservedObject private var lxStore = LXSourceStore.shared
     @State private var showFilePicker = false
+    @State private var showLXFilePicker = false
     @State private var installURLText = ""
+    @State private var lxURLText = ""
     @State private var status: String?
     @State private var loginPlatform: SodaPluginRegistry.Platform?
 
@@ -1055,6 +1058,43 @@ struct SodaPluginPage: View {
                     }
                 }
             }
+            Section("LX 音源（落雪，只解析播放，不用登录）") {
+                if lxStore.sources.isEmpty {
+                    Text("还没加 LX 音源，粘贴音源网址或选 .js 文件添加")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(lxStore.sources) { source in
+                    HStack(spacing: SodaSpacing.md) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(source.name).font(.headline)
+                            Text(source.loadError
+                                 ?? "已启用：拿不到流时最高档兜底解析")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { source.enabled },
+                            set: { lxStore.setEnabled($0, id: source.id) }))
+                            .labelsHidden()
+                    }
+                    .swipeActions {
+                        Button("删除", role: .destructive) {
+                            lxStore.remove(id: source.id)
+                        }
+                    }
+                }
+                HStack {
+                    TextField("LX 音源网址 .js", text: $lxURLText)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("添加") { installLXFromURL() }
+                        .disabled(lxURLText.trimmingCharacters(
+                            in: .whitespaces).isEmpty)
+                }
+                Button { showLXFilePicker = true } label: {
+                    Label("从文件添加 LX 音源", systemImage: "doc.badge.plus")
+                }
+            }
             Section("安装插件") {
                 Button { showFilePicker = true } label: {
                     Label("从文件安装", systemImage: "folder")
@@ -1078,7 +1118,24 @@ struct SodaPluginPage: View {
         .navigationTitle("插件 / 登录")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { EditButton() }
-        .onAppear { registry.loadIfNeeded() }
+                .onAppear {
+            registry.loadIfNeeded()
+            lxStore.loadIfNeeded()
+        }
+        .sheet(isPresented: $showLXFilePicker) {
+            PluginDocumentPicker { url in
+                showLXFilePicker = false
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let script = try String(contentsOf: url, encoding: .utf8)
+                    let name = try lxStore.install(script: script)
+                    status = "已添加 LX 音源：\(name)"
+                } catch {
+                    status = "添加失败：\(error.localizedDescription)"
+                }
+            } onCancel: { showLXFilePicker = false }
+        }
         .sheet(isPresented: $showFilePicker) {
             PluginDocumentPicker { url in
                 showFilePicker = false
@@ -1094,6 +1151,24 @@ struct SodaPluginPage: View {
         }
         .sheet(item: $loginPlatform) { platform in
             SodaPluginLoginSheet(platform: platform)
+        }
+    }
+
+    private func installLXFromURL() {
+        let text = lxURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
+            status = "LX 音源网址不对"
+            return
+        }
+        status = "正在下载 LX 音源…"
+        Task {
+            do {
+                let name = try await lxStore.install(from: url)
+                status = "已添加 LX 音源：\(name)"
+                lxURLText = ""
+            } catch {
+                status = "添加失败：\(error.localizedDescription)"
+            }
         }
     }
 
