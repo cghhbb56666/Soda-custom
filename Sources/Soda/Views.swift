@@ -161,8 +161,14 @@ final class CoverCache {
         if let raw, raw.hasPrefix("/") {
             return cache.object(forKey: raw as NSString)
         }
-        guard let url = Self.normalized(raw, large: large) else { return nil }
-        return cache.object(forKey: url.absoluteString as NSString)
+        // Any candidate already in memory counts, biggest first:
+        // the HD guess may have failed while a mid size landed.
+        for url in Self.candidates(raw, large: large) {
+            if let hit = cache.object(forKey: url.absoluteString as NSString) {
+                return hit
+            }
+        }
+        return nil
     }
     func image(for raw: String?, large: Bool = false) async -> UIImage? {
         // Embedded local covers live as files in the sandbox.
@@ -181,29 +187,26 @@ final class CoverCache {
             if let loaded { store(loaded, for: raw as NSString) }
             return loaded
         }
-        guard let url = Self.normalized(raw, large: large) else { return nil }
-        if let hit = await fetch(url) { return hit }
-        // The HD size rewrite is a guess per CDN; if that size does
-        // not exist the original URL still serves the cover.
-        if let plain = Self.normalized(raw, large: large, upgrade: false), plain != url,
-           let hit = await fetch(plain) { return hit }
-        // Last resort: the pre-HD sizes every CDN is known to serve.
-        if let down = Self.downgraded(url), down != url {
-            return await fetch(down)
+        // Try the CDN sizes biggest first and keep the largest
+        // image that actually comes back. The old chain returned
+        // the first success, and on failure fell back to the
+        // original list-size URL before the mid sizes, so a CDN
+        // that does not serve the guessed HD bucket (or serves
+        // it small) pinned a ~150px cover on the player page
+        // and lock screen (user screenshots 2026-12-24, still
+        // blurry on build178). List rows stop at first success;
+        // big artwork keeps going until it is genuinely big.
+        var best: UIImage?
+        for url in Self.candidates(raw, large: large) {
+            guard let hit = await fetch(url) else { continue }
+            if !large { return hit }
+            let side = max(hit.size.width, hit.size.height)
+            if best == nil || side > max(best!.size.width, best!.size.height) {
+                best = hit
+            }
+            if side >= 800 { break }
         }
-        return nil
-    }
-    private static func downgraded(_ url: URL) -> URL? {
-        var text = url.absoluteString
-        func swap(_ pattern: String, _ replacement: String) {
-            text = text.replacingOccurrences(of: pattern, with: replacement,
-                                             options: .regularExpression)
-        }
-        swap("param=[0-9]+y[0-9]+", "param=400y400")
-        swap("R[0-9]+x[0-9]+", "R300x300")
-        swap("(stdmusic/)[0-9]+(/)", "${1}300${2}")
-        swap("(albumcover/)[0-9]+(/)", "${1}300${2}")
-        return URL(string: text)
+        return best
     }
     private func fetch(_ url: URL) async -> UIImage? {
         let key = url.absoluteString as NSString
@@ -265,45 +268,88 @@ final class CoverCache {
         for byte in key.utf8 { hash = hash &* 33 &+ UInt64(byte) }
         return dir.appendingPathComponent("\(hash).img")
     }
-    /// Cover URLs arrive small (NetEase was pinned to 400px, QQ
-    /// and Kugou to 300px) while the player/hero artwork renders
-    /// at ~1050px, so every big cover looked blurred. Rewrite to
-    /// the CDN's HD size: list rows 500px, big artwork 1200px
-    /// (QQ tops out at 800px; verified live, 1000px 404s). Old
-    /// stored 300px URLs upgrade here too, and the new URL is a
-    /// new cache key, so no stale blurry file is ever reused.
-    static func normalized(_ raw: String?, large: Bool = false, upgrade: Bool = true) -> URL? {
-        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+    /// Cover URLs arrive small (list size) while the player /
+    /// lock-screen artwork renders at ~1050px, so candidates
+    /// rewrite each CDN to its big sizes, biggest first, with
+    /// the untouched URL last. QQ's original is the URL with
+    /// the R-size segment stripped (Coda does the same); R800
+    /// alone still read soft. ByteDance (Qishui) URLs are
+    /// signed: rewriting the resize segment invalidates the
+    /// signature and the fetch 403s, which is how build178
+    /// fell back to the small original, so those pass through
+    /// untouched. Unknown hosts (Migu, Bodian) also pass
+    /// through: their URLs carry no size segment to raise.
+    static func candidates(_ raw: String?, large: Bool = false) -> [URL] {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return [] }
         if text.hasPrefix("//") { text = "https:" + text }
         if text.hasPrefix("http://") { text = "https://" + text.dropFirst(7) }
         text = text.replacingOccurrences(of: " ", with: "%20")
-        guard upgrade else { return URL(string: text) }
-        func swap(_ pattern: String, _ replacement: String) {
-            text = text.replacingOccurrences(of: pattern, with: replacement,
-                                             options: .regularExpression)
+        func swap(_ base: String, _ pattern: String, _ replacement: String) -> String {
+            base.replacingOccurrences(of: pattern, with: replacement,
+                                      options: .regularExpression)
         }
+        var texts: [String] = []
         if text.contains("126.net") {
-            let size = large ? "1200y1200" : "500y500"
-            if text.contains("param=") { swap("param=[0-9]+y[0-9]+", "param=" + size) }
-            else { text += (text.contains("?") ? "&" : "?") + "param=" + size }
-        } else if text.contains("gtimg.cn") {
-            swap("R[0-9]+x[0-9]+", large ? "R800x800" : "R500x500")
+            for size in large ? [1200, 800] : [500] {
+                if text.contains("param=") {
+                    texts.append(swap(text, "param=[0-9]+y[0-9]+",
+                                      "param=\(size)y\(size)"))
+                } else {
+                    texts.append(text + (text.contains("?") ? "&" : "?")
+                                 + "param=\(size)y\(size)")
+                }
+            }
+        } else if text.contains("gtimg.cn") || text.contains("qpic.cn") {
+            if large {
+                texts.append(swap(text, "R[0-9]+x[0-9]+", ""))
+                texts.append(swap(text, "R[0-9]+x[0-9]+", "R800x800"))
+                texts.append(swap(text, "R[0-9]+x[0-9]+", "R500x500"))
+            } else {
+                texts.append(swap(text, "R[0-9]+x[0-9]+", "R500x500"))
+            }
         } else if text.contains("kugou") {
-            let size = large ? "800" : "400"
-            text = text.replacingOccurrences(of: "{size}", with: size)
-            swap("(stdmusic/)[0-9]+(/)", "${1}" + size + "${2}")
+            for size in large ? [1200, 800, 400] : [400] {
+                var t = text.replacingOccurrences(of: "{size}", with: "\(size)")
+                t = swap(t, "((?:stdmusic|softhead|custom)/)[0-9]+(/)",
+                         "${1}\(size)${2}")
+                texts.append(t)
+            }
         } else if text.contains("kuwo") {
-            swap("(albumcover/)[0-9]+(/)", large ? "${1}800${2}" : "${1}500${2}")
+            for size in large ? [800, 500] : [500] {
+                var t = text.replacingOccurrences(of: "{size}", with: "\(size)")
+                t = swap(t, "(albumcover/)[0-9]+(/)", "${1}\(size)${2}")
+                texts.append(t)
+            }
         } else if text.contains("mzstatic.com") {
-            // Apple Music artwork: .../300x300bb.jpg -> 1200 for big art.
-            swap("[0-9]+x[0-9]+bb", large ? "1200x1200bb" : "500x500bb")
-        } else if text.contains("douyinpic.com") || text.contains("byteimg.com") {
-            // Qishui/Douyin CDN resize params arrive at list size.
-            let size = large ? "1080" : "500"
-            swap("resize:[0-9]+:[0-9]+", "resize:" + size + ":" + size)
-            swap("c5_[0-9]+x[0-9]+", "c5_" + size + "x" + size)
+            for size in large ? [1200, 600] : [500] {
+                texts.append(swap(text, "[0-9]+x[0-9]+bb",
+                                  "\(size)x\(size)bb"))
+            }
+        } else if text.contains("scdn.co") {
+            // Spotify image IDs embed the size bucket:
+            // 00004851 = 64px, 00001e02 = 300px, 0000b273 = 640px.
+            if large {
+                texts.append(swap(text, "00004851|00001e02", "0000b273"))
+            }
         }
-        return URL(string: text)
+        texts.append(text)
+        var seen = Set<String>()
+        return texts.compactMap { t in
+            guard seen.insert(t).inserted else { return nil }
+            return URL(string: t)
+        }
+    }
+    static func normalized(_ raw: String?, large: Bool = false,
+                           upgrade: Bool = true) -> URL? {
+        if !upgrade {
+            guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            if text.hasPrefix("//") { text = "https:" + text }
+            if text.hasPrefix("http://") { text = "https://" + text.dropFirst(7) }
+            return URL(string: text.replacingOccurrences(of: " ", with: "%20"))
+        }
+        return candidates(raw, large: large).first
     }
 }
 
@@ -342,7 +388,9 @@ struct CoverImage: View {
                 image = nil
             }
             let loaded = await CoverCache.shared.image(for: cover, large: large)
-            if !Task.isCancelled { image = loaded }
+            // A failed HD load keeps the seeded small cover
+            // instead of dropping to the placeholder.
+            if !Task.isCancelled, let loaded { image = loaded }
         }
     }
 }
