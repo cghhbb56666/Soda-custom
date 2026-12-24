@@ -196,17 +196,32 @@ final class CoverCache {
         // and lock screen (user screenshots 2026-12-24, still
         // blurry on build178). List rows stop at first success;
         // big artwork keeps going until it is genuinely big.
-        var best: UIImage?
-        for url in Self.candidates(raw, large: large) {
-            guard let hit = await fetch(url) else { continue }
-            if !large { return hit }
-            let side = max(hit.size.width, hit.size.height)
-            if best == nil || side > max(best!.size.width, best!.size.height) {
-                best = hit
+        let urls = Self.candidates(raw, large: large)
+        if !large {
+            for url in urls {
+                if let hit = await fetch(url) { return hit }
             }
-            if side >= 800 { break }
+            return nil
         }
-        return best
+        // build184: 高清候选并行取、选实际最大的一张。
+        // 原来逐个串行试尺寸，一个候选慢/超时就拖几秒，
+        // 播放页和锁屏长时间停在小图上（看着就是糊）；
+        // 并行总流量不变，到手快得多。
+        return await withTaskGroup(of: UIImage?.self) { group in
+            for url in urls {
+                group.addTask { await self.fetch(url) }
+            }
+            var best: UIImage?
+            for await hit in group {
+                guard let hit else { continue }
+                let side = max(hit.size.width, hit.size.height)
+                if best == nil
+                    || side > max(best!.size.width, best!.size.height) {
+                    best = hit
+                }
+            }
+            return best
+        }
     }
     private func fetch(_ url: URL) async -> UIImage? {
         let key = url.absoluteString as NSString
@@ -240,7 +255,7 @@ final class CoverCache {
             return Self.downsampled(img)
         }.value
         if let diskHit { store(diskHit, for: key); return diskHit }
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        var req = URLRequest(url: url, timeoutInterval: 8) // build184: 死候选别拖高清封面
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         if let host = url.host {
             if host.contains("126.net") { req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer") }
@@ -262,7 +277,7 @@ final class CoverCache {
     }
     static func diskURL(for key: String) -> URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("covers", isDirectory: true)
+            .appendingPathComponent("covers-v2", isDirectory: true) // build184: 旧缓存里小图占了高清 URL 的坑且永不过期，换目录弃用
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var hash: UInt64 = 5381
         for byte in key.utf8 { hash = hash &* 33 &+ UInt64(byte) }
@@ -291,7 +306,7 @@ final class CoverCache {
         }
         var texts: [String] = []
         if text.contains("126.net") {
-            for size in large ? [1200, 800] : [500] {
+            for size in large ? [1200, 1000, 800] : [500] {
                 if text.contains("param=") {
                     texts.append(swap(text, "param=[0-9]+y[0-9]+",
                                       "param=\(size)y\(size)"))
@@ -303,13 +318,14 @@ final class CoverCache {
         } else if text.contains("gtimg.cn") || text.contains("qpic.cn") {
             if large {
                 texts.append(swap(text, "R[0-9]+x[0-9]+", ""))
+                texts.append(swap(text, "R[0-9]+x[0-9]+", "R1000x1000"))
                 texts.append(swap(text, "R[0-9]+x[0-9]+", "R800x800"))
                 texts.append(swap(text, "R[0-9]+x[0-9]+", "R500x500"))
             } else {
                 texts.append(swap(text, "R[0-9]+x[0-9]+", "R500x500"))
             }
         } else if text.contains("kugou") {
-            for size in large ? [1200, 800, 400] : [400] {
+            for size in large ? [1200, 800, 600, 400] : [400] {
                 var t = text.replacingOccurrences(of: "{size}", with: "\(size)")
                 t = swap(t, "((?:stdmusic|softhead|custom)/)[0-9]+(/)",
                          "${1}\(size)${2}")
