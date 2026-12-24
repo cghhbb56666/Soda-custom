@@ -2041,7 +2041,9 @@ struct PlayerView: View {
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: icon).font(.system(size: 11, weight: .semibold))
-                Text(player.actualQualityLabel)
+                Text(player.activePlatformLabel.isEmpty
+                     ? player.actualQualityLabel
+                     : "\(player.actualQualityLabel) · \(player.activePlatformLabel)")
                     .font(.system(size: 12, weight: .semibold))
             }
             .foregroundStyle(text)
@@ -3484,7 +3486,9 @@ private struct PlayerScrubber: View {
             HStack(spacing: 4) {
                 Image(systemName: "waveform")
                     .font(.system(size: 10, weight: .semibold))
-                Text(player.actualQualityLabel)
+                Text(player.activePlatformLabel.isEmpty
+                     ? player.actualQualityLabel
+                     : "\(player.actualQualityLabel) · \(player.activePlatformLabel)")
                     .font(.system(size: 11, weight: .semibold))
             }
             .foregroundStyle(.white)

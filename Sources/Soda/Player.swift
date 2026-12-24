@@ -238,6 +238,38 @@ final class Player: ObservableObject {
     var actualQualityLabel: String {
         current?.localFile != nil ? "本地文件" : activeQuality.name
     }
+    /// Which platform is actually serving the current
+    /// stream, shown beside the quality badge. Starts as
+    /// the song's own platform and follows the resolver:
+    /// a cross-platform fallback updates it to the platform
+    /// that really delivered the audio.
+    @Published private(set) var activePlatformLabel: String = ""
+    static func platformLabel(source: String, song: Song) -> String {
+        switch source {
+        case "local": return "本地"
+        case "plugin": return song.platform.displayName
+        case "audio-source-plugin": return "音源插件"
+        case "qq-vkey", "qq-public": return Platform.qq.displayName
+        case "qishui": return Platform.qishui.displayName
+        case "migu": return Platform.migu.displayName
+        case "meting", "mirror": return Platform.netease.displayName
+        case "bili": return "B站"
+        default:
+            if source.hasPrefix("parser-") {
+                switch String(source.dropFirst("parser-".count)) {
+                case "wy": return Platform.netease.displayName
+                case "tx": return Platform.qq.displayName
+                case "kg": return Platform.kugou.displayName
+                case "qs": return Platform.qishui.displayName
+                case "bd": return Platform.bodian.displayName
+                case "kw": return Platform.kuwo.displayName
+                case "mg": return Platform.migu.displayName
+                default: return song.platform.displayName
+                }
+            }
+            return song.platform.displayName
+        }
+    }
     func applyVolume() { av?.volume = effectiveVolume }
     // Sleep timer: either a deadline or stop after this song.
     @Published var sleepEndsAt: Date?
@@ -336,6 +368,7 @@ final class Player: ObservableObject {
     /// end-of-song advance owns the switch.
     private var preparedNextID: String?
     private var preparedQuality: Quality?
+    private var preparedPlatformLabel: String?
     private var preparedNextItem: AVPlayerItem?
     private var preparedNextPlayer: AVPlayer?
     private var prepareTask: Task<Void, Never>?
@@ -1019,6 +1052,8 @@ final class Player: ObservableObject {
         wantsPlay = autoplay
         starting = true
         activeQuality = startQuality
+        activePlatformLabel = song.localFile != nil
+            ? "本地" : song.platform.displayName
         if countPlay {
             recoveryAttempts = 0; recoveryResumePosition = -1
             shortStreamSeen = nil; shortStreamRecoverySongID = nil
@@ -1036,8 +1071,11 @@ final class Player: ObservableObject {
                preparedNextID == song.id, let preparedItem = preparedNextItem,
                let preparedPlayer = preparedNextPlayer, preparedItem.status != .failed {
                 if let preparedQuality { activeQuality = preparedQuality }
+                if let preparedPlatformLabel {
+                    activePlatformLabel = preparedPlatformLabel
+                }
                 preparedNextID = nil; preparedNextItem = nil; preparedNextPlayer = nil
-                preparedQuality = nil
+                preparedQuality = nil; preparedPlatformLabel = nil
                 plannedNextID = nil
                 currentLoader?.invalidate()
                 currentLoader = preparedLoader; preparedLoader = nil
@@ -1082,6 +1120,8 @@ final class Player: ObservableObject {
                    actual != startQuality {
                     activeQuality = actual
                 }
+                activePlatformLabel = Self.platformLabel(
+                    source: stream.source, song: song)
             } else {
                 let stream = try await resolver.resolveDetailed(
                     song: song, token: startQuality.rawValue, fresh: fresh)
@@ -1090,6 +1130,8 @@ final class Player: ObservableObject {
                    actual != startQuality {
                     activeQuality = actual
                 }
+                activePlatformLabel = Self.platformLabel(
+                    source: stream.source, song: song)
             }
             if smartAudio, song.localFile == nil {
                 LineHealthStore.shared.record(
@@ -1752,6 +1794,7 @@ final class Player: ObservableObject {
     private func clearPreparedNext() {
         prepareTask?.cancel(); prepareTask = nil
         preparedNextID = nil; preparedNextItem = nil; preparedNextPlayer = nil
+        preparedQuality = nil; preparedPlatformLabel = nil
         preparedLoader?.invalidate(); preparedLoader = nil
         plannedNextID = nil
         if let preparedFileURL, preparedFileURL != activeStagedFileURL {
@@ -1899,6 +1942,8 @@ final class Player: ObservableObject {
             preparedNextItem = item
             preparedNextPlayer = deck
             preparedQuality = actual
+            preparedPlatformLabel = Self.platformLabel(
+                source: stream.source, song: nextSong)
             preparedLoader = made.loader
             preparedFileURL = staged
             cleanupStagedFiles()

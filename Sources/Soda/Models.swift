@@ -32,6 +32,23 @@ enum Platform: String, Codable, CaseIterable {
         case .local: return "本地"
         }
     }
+    /// Real platform name for the player badge (用户
+    /// 2026-12-24：音质旁边显示哪个平台在播）；`name`
+    /// above stays the obfuscated line label elsewhere.
+    var displayName: String {
+        switch self {
+        case .netease: return "网易云音乐"
+        case .qq: return "QQ音乐"
+        case .kugou: return "酷狗音乐"
+        case .qishui: return "汽水音乐"
+        case .bodian: return "波点音乐"
+        case .kuwo: return "酷我音乐"
+        case .migu: return "咪咕音乐"
+        case .spotify: return "Spotify"
+        case .youtube: return "YouTube"
+        case .local: return "本地"
+        }
+    }
 }
 
 struct Song: Identifiable, Codable, Equatable, Hashable {
