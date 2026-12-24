@@ -8,7 +8,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-26-intel]
+        runner: [macos-15-intel, macos-26-intel, macos-15, macos-26] # build184: Intel 池连续排队超时，加 arm 池抢机
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
