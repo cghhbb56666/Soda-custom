@@ -938,15 +938,16 @@ final class Player: ObservableObject {
         let loader = StreamCacheLoader(remoteURL: url, songID: song.id, tier: tier.rawValue,
                                        discardExisting: bypassCache)
         let item = AVPlayerItem(asset: loader.makeAsset())
-        // build171: 起播只等约3秒缓冲就出声，母带原来等10秒
-        // + automaticallyWaits 一起把切歌卡在 0:00 转圈。
-        // 这只是起播缓冲门槛，音质档位不变、不降音质；
-        // 后续字节由 StreamCache 边下边播续上。
-        item.preferredForwardBufferDuration = 3
+        // build176: 起播先小缓冲快出声（5 秒），出声后
+        // watch() 把目标涨到 30 秒深缓冲。build171 的 3 秒
+        // 薄缓冲整首歌都只有 3 秒垫子，网络一抖就卡；
+        // 音质档位不变、不降音质。
+        item.preferredForwardBufferDuration = 5
+        item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         return (item, loader)
     }
     private func configure(_ player: AVPlayer) {
-        player.automaticallyWaitsToMinimizeStalling = false // build171: 起播不等缓冲（母带转圈卡0:00），不降音质
+        player.automaticallyWaitsToMinimizeStalling = true // build176: 恢复等缓冲——false 时缓冲一空 rate 掉 0 且不自动续播，播放中卡住不动；起播快靠 5 秒小缓冲，不靠关这个
         player.volume = effectiveVolume
     }
 
@@ -974,6 +975,9 @@ final class Player: ObservableObject {
         let backgroundAssertion = beginBackgroundAssertion()
         defer { endBackgroundAssertion(backgroundAssertion) }
         cancelMix(advanceIfEnded: false)
+        // build176: 切歌优先——后台预解析立刻让路，
+        // 不跟正在起播的歌抢插件/网络（切歌更卡的来源之一）。
+        prefetchTask?.cancel(); prefetchTask = nil
         if preparedNextID != song.id {
             clearPreparedNext()
         } else if preparedNextPlayer == nil {
@@ -1388,6 +1392,12 @@ final class Player: ObservableObject {
                 }
                 self.publishLyricIfChanged()
                 self.savePlaybackPosition()
+                // build176: 已经出声了就把前向缓冲目标涨到
+                // 30 秒，让 StreamCache 提前多下，网络抖动
+                // 有垫子，不再播着播着就卡。
+                if now > 0.5, item.preferredForwardBufferDuration < 30 {
+                    item.preferredForwardBufferDuration = 30
+                }
                 self.maybePrepareNext()
                 self.maybeBeginMix()
                 self.maybePrefetchNext()
@@ -1581,7 +1591,13 @@ final class Player: ObservableObject {
             return
         }
         let stalledFor = Date().timeIntervalSince(lastAdvanceAt)
-        let nearEnd = duration > 0 && duration - now < 2
+        // build176: 歌单时长和流的实际时长常差几秒，只看
+        // 歌单时长会把「实际已播完」当成中途卡顿去恢复同一首，
+        // 表现为播完停了不切。取流自身时长为准。
+        let itemDuration = item.duration.seconds
+        let effectiveEnd = (itemDuration.isFinite && itemDuration > 0)
+            ? itemDuration : duration
+        let nearEnd = effectiveEnd > 0 && effectiveEnd - now < 2
         if nearEnd {
             // The end-of-item notification is the normal
             // advance, but it is a single point of failure:
@@ -1594,11 +1610,19 @@ final class Player: ObservableObject {
             // song is over: advance here as the fallback.
             // next(auto:) still honours repeat-one and
             // sleep-after-current.
-            if now >= duration - 1.5, stalledFor >= 3,
+            if now >= effectiveEnd - 1.5, stalledFor >= 3,
                (av?.rate ?? 0) == 0 {
                 lastAdvancePosition = now; lastAdvanceAt = Date()
                 next(auto: true)
             }
+            return
+        }
+        // build176: 时长对不上、结束通知又丢了时，尾巴最后
+        // 几秒静默 6 秒以上也直接切下一首，不坐等恢复同一首。
+        if duration > 0, duration - now < 6, stalledFor >= 6,
+           (av?.rate ?? 0) == 0 {
+            lastAdvancePosition = now; lastAdvanceAt = Date()
+            next(auto: true)
             return
         }
         let thresholds = smartAudio
@@ -1826,11 +1850,11 @@ final class Player: ObservableObject {
                   current?.id != nextSong.id else { return }
             var playURL = url
             var staged: URL?
-            if !url.isFileURL {
-                // The next song is downloaded whole ahead of the
-                // seam; if that fails the prepared deck still
-                // plays through the stream cache, never a bare
-                // stream that stalls at the switch.
+            if !url.isFileURL, autoMix {
+                // build176: 整首预下载只在 AutoMix 需要无缝
+                // 交叉时做。平时它跟正在播的歌抢带宽（母带
+                // 几十 MB），正是播放中卡的来源；不开 AutoMix
+                // 时备好地址 + 流式 deck（可暂停预缓冲）就够切。
                 staged = await stageFile(song: nextSong, from: url)
                 guard !Task.isCancelled, preparedNextID == nextSong.id,
                       current?.id != nextSong.id else {
@@ -1844,6 +1868,9 @@ final class Player: ObservableObject {
             }
             let made = makeItem(url: playURL, song: nextSong, tier: quality)
             let item = made.item
+            // build176: 备播 deck 暂停时也能预缓冲 15 秒，
+            // 切过去不用从 0 缓冲。
+            if staged == nil { item.preferredForwardBufferDuration = 15 }
             await applyEQ(to: item)
             guard !Task.isCancelled, preparedNextID == nextSong.id,
                   current?.id != nextSong.id else {
@@ -1852,7 +1879,7 @@ final class Player: ObservableObject {
                 return
             }
             let deck = AVPlayer(playerItem: item)
-            deck.automaticallyWaitsToMinimizeStalling = false // build171: 起播不等缓冲（母带转圈卡0:00），不降音质
+            deck.automaticallyWaitsToMinimizeStalling = true // build176: 同 configure，缓冲空了要能自动续
             deck.volume = 0
             preparedNextItem = item
             preparedNextPlayer = deck
@@ -1990,9 +2017,9 @@ final class Player: ObservableObject {
         // (prepared deck handover + next resolve + artwork)
         // is the heaviest moment: never start the 30-song
         // pre-resolve in the last stretch of a song.
-        guard isPlaying, duration > 0, bufferedAhead() >= 3,
+        guard isPlaying, duration > 0, bufferedAhead() >= 15,
               duration - position > 30,
-              prefetchTask == nil,
+              prefetchTask == nil, prepareTask == nil,
               let current, queue.count > 1,
               let idx = queue.firstIndex(where: { $0.id == current.id })
         else { return }
@@ -2014,12 +2041,14 @@ final class Player: ObservableObject {
                 add(queue[(idx - distance % n + n) % n])
             }
         }
+        // build176: 只备最近 6 首（下一首/上一首优先），
+        // 原来 30 首两条道一起打插件，当前歌缓冲只有
+        // 3 秒时就开跑，播放和切歌都被拖卡。
         let targets = Array(ordered.filter { song in
             guard let at = prefetchedAt[song.id] else { return true }
             return now.timeIntervalSince(at) > 600
-        }.prefix(30))
+        }.prefix(6))
         guard !targets.isEmpty else { return }
-        for target in targets { prefetchedAt[target.id] = now }
         if prefetchedAt.count > 200 {
             prefetchedAt = prefetchedAt.filter {
                 now.timeIntervalSince($0.value) <= 600
@@ -2027,8 +2056,7 @@ final class Player: ObservableObject {
         }
         prefetchedID = targets.first?.id
         let quality = quality
-        let lanes = [targets.enumerated().filter { $0.offset % 2 == 0 }.map(\.element),
-                     targets.enumerated().filter { $0.offset % 2 == 1 }.map(\.element)]
+        let lanes = [targets] // build176: 单道顺序解析，不并行打插件
         prefetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.prefetchTask = nil }
@@ -2038,16 +2066,24 @@ final class Player: ObservableObject {
                         for (position, target) in lane.enumerated() {
                             guard let self, !Task.isCancelled else { return }
                             if self.starting
+                                || self.bufferedAhead() < 8
                                 || (self.duration > 0
                                     && self.duration - self.position < 20) {
-                                self.prefetchedAt[target.id] = nil
+                                // 当前歌缓冲变薄就让路，
+                                // 这首不记已备，之后再排。
                                 continue
                             }
                             // 队列已换掉的歌不用再备，省插件请求。
                             guard self.queue.contains(where: { $0.id == target.id })
                             else { continue }
-                            guard let url = try? await self.resolver.resolve(
-                                song: target, token: quality.rawValue),
+                            let resolved = try? await self.resolver.resolve(
+                                song: target, token: quality.rawValue)
+                            // 试过才记时间：被切歌取消的
+                            // 不会假装已备好 10 分钟。
+                            if !Task.isCancelled {
+                                self.prefetchedAt[target.id] = Date()
+                            }
+                            guard let url = resolved,
                                   !url.isFileURL else { continue }
                             // 只有最近的一首预热首字节。
                             guard laneIndex == 0, position == 0 else { continue }
