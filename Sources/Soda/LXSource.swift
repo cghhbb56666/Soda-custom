@@ -140,9 +140,11 @@ final class LXSourceStore: ObservableObject {
         }
     }
 
-    /// LX 兜底解析：平台插件 + 原生线都拿不到时调用。
+    /// LX 解析：原生线全失败时兜底，手里只有低档时升级。
+    /// `aboveRank` 只试比它更高档（128k=0…master=4），
+    /// 总时长封顶 12 秒，免得逐档超时把切歌拖死。
     /// 返回 (直链, 实际档位 token)。
-    func resolve(song: Song) async -> (URL, String)? {
+    func resolve(song: Song, aboveRank: Int = -1) async -> (URL, String)? {
         loadIfNeeded()
         guard let code = Self.lxCode(for: song.platform) else { return nil }
         let rawID: String
@@ -180,13 +182,27 @@ final class LXSourceStore: ObservableObject {
         }
         let order = ["master", "atmos_plus", "atmos", "hires",
                      "flac24bit", "flac", "320k", "128k"]
+        func rank(_ quality: String) -> Int {
+            switch quality {
+            case "master", "atmos_plus", "atmos": return 4
+            case "hires", "flac24bit": return 3
+            case "flac": return 2
+            case "320k": return 1
+            default: return 0
+            }
+        }
+        let deadline = Date().addingTimeInterval(12)
         for info in sources where info.enabled {
             guard let runtime = runtime(for: info) else { continue }
             let declared = runtime.qualitys[code] ?? info.qualitys[code] ?? []
             guard !declared.isEmpty else { continue }
-            for quality in order where declared.contains(quality) {
+            for quality in order
+            where declared.contains(quality) && rank(quality) > aboveRank {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining > 0.5 else { return nil }
                 if let url = await runtime.musicURL(
-                    source: code, quality: quality, musicInfo: musicInfo) {
+                    source: code, quality: quality, musicInfo: musicInfo,
+                    timeout: min(8, remaining)) {
                     let token: String
                     switch quality {
                     case "master", "atmos_plus", "atmos": token = "master"
@@ -471,7 +487,8 @@ final class LXRuntime: @unchecked Sendable {
 
     /// 调脚本 request 动作要 musicUrl；超时/失败返回 nil。
     func musicURL(source: String, quality: String,
-                  musicInfo: [String: Any]) async -> URL? {
+                  musicInfo: [String: Any],
+                  timeout: Double = 8) async -> URL? {
         await withCheckedContinuation { continuation in
             var done = false
             let finish: (URL?) -> Void = { url in
@@ -523,7 +540,7 @@ final class LXRuntime: @unchecked Sendable {
                     unsafeBitCast(onOK, to: AnyObject.self)])
                 result.invokeMethod("catch", withArguments: [
                     unsafeBitCast(onFail, to: AnyObject.self)])
-                DispatchQueue.global().asyncAfter(deadline: .now() + 25) {
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
                     finish(nil)
                 }
             }

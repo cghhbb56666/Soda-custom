@@ -644,12 +644,20 @@ struct NativeSourceProvider {
             return ResolvedStream(
                 url: local, source: "local", actualToken: token)
         }
-        // 插件歌曲先走插件取流（最高档优先，不降音质）；
-        // 拿不到再走 Soda 原生线跨平台兜底。
+        // 插件歌曲先走插件取流（最高档优先，不降音质）。
+        // build183：插件只给低档（如标准）时不能直接播——
+        // 先留作保底，继续试原生线 / LX / 音源插件，取最高档。
+        // 2026-12-24 实测：选母带、QQ 歌实际标准，就是低档
+        // 先到先播、其它线根本没机会。
+        var best: ResolvedStream?
         if song.handle.hasPrefix("plugin:"),
            let plugin = await SodaPluginRegistry.shared.playbackURL(for: song, fresh: fresh) {
-            return ResolvedStream(url: plugin.0, source: "plugin",
-                                  actualToken: plugin.1)
+            let stream = ResolvedStream(url: plugin.0, source: "plugin",
+                                        actualToken: plugin.1)
+            if Self.tokenRank(stream.actualToken) >= Self.tokenRank(token) {
+                return stream
+            }
+            best = stream
         }
         let target = Self.target(for: song)
         let cacheKey = Self.cacheKey(target: target, token: token, song: song)
@@ -657,31 +665,39 @@ struct NativeSourceProvider {
         // address that just died (expired token / dead CDN node):
         // fresh skips the cache read and overwrites the entry.
         if !fresh, let cached = await NativeSourceCache.shared.value(for: cacheKey) {
-            return cached
+            // 低档地址曾被存进高档 key（旧版），不能再直接用。
+            if Self.tokenRank(cached.actualToken) >= Self.tokenRank(token) {
+                return cached
+            }
+            if best == nil
+                || Self.tokenRank(cached.actualToken)
+                    > Self.tokenRank(best!.actualToken) {
+                best = cached
+            }
         }
         // A deterministic refusal (no line carries it, preview
         // only at this tier) is remembered briefly so repeat
         // taps and prefetch do not re-ask every upstream.
-        if !fresh,
+        if !fresh, best == nil,
            let negative = await NativeSourceCache.shared.negative(for: cacheKey) {
             throw Self.miss(negative, kind: .notFound)
         }
         do {
-            return try await ResolveGate.shared.run(
+            let stream = try await ResolveGate.shared.run(
                 key: cacheKey + (fresh ? "|fresh" : "")
             ) {
             do {
                 let stream = try await Self.withBudget {
                     try await Self.resolveURL(line: target.line, id: target.id, token: token, mediaMid: target.mediaMid, numericID: target.numericID, contentID: target.contentID, name: song.name, artist: song.artist, durationMS: song.durationMS, imported: song.platform == .spotify || song.platform == .youtube)
                 }
-                await NativeSourceCache.shared.store(stream, for: cacheKey)
-                // Cache under the actual tier too: a later
-                // request at the tier this stream really is
-                // should hit it instead of resolving again.
-                if stream.actualToken != token {
-                    let actualKey = Self.cacheKey(
-                        target: target, token: stream.actualToken, song: song)
-                    await NativeSourceCache.shared.store(stream, for: actualKey)
+                // 只按实际档位存；低档不许占高档 key，
+                // 否则下次点播又直接拿到标准音质。
+                let actualKey = Self.cacheKey(
+                    target: target, token: stream.actualToken, song: song)
+                await NativeSourceCache.shared.store(stream, for: actualKey)
+                if Self.tokenRank(stream.actualToken)
+                    >= Self.tokenRank(token) {
+                    await NativeSourceCache.shared.store(stream, for: cacheKey)
                 }
                 return stream
             } catch {
@@ -695,19 +711,55 @@ struct NativeSourceProvider {
                 throw error
             }
             }
+            if best == nil
+                || Self.tokenRank(stream.actualToken)
+                    > Self.tokenRank(best!.actualToken) {
+                best = stream
+            }
         } catch {
-            // 平台插件 + Soda 原生线都拿不到：先 LX 音源，再音源
-            // 插件（如映匣）兜底解析，还拿不到才抛原失败。
-            if let lx = await LXSourceStore.shared.resolve(song: song) {
-                return ResolvedStream(url: lx.0, source: "lx",
-                                      actualToken: lx.1)
+            if best == nil {
+                // 原生线全失败且无保底：LX / 音源插件兜底，
+                // 还拿不到才抛原失败（下方统一处理）。
+                if let upgraded = await Self.upgrade(
+                    song: song, above: nil) {
+                    return upgraded
+                }
+                throw error
             }
-            if let source = await SodaPluginRegistry.shared.audioSourceURL(for: song) {
-                return ResolvedStream(url: source.0, source: "audio-source-plugin",
-                                      actualToken: source.1)
-            }
-            throw error
+            // 有低档保底：不抛错，继续试升级线。
         }
+        // 拿到手的档位低于所选档位：再试 LX / 音源插件升级，
+        // 只接受更高档；都升不上去才用手里最高的那条。
+        if let best,
+           Self.tokenRank(best.actualToken) < Self.tokenRank(token),
+           let upgraded = await Self.upgrade(
+               song: song, above: best.actualToken) {
+            return upgraded
+        }
+        if let best { return best }
+        throw Self.miss("解析失败")
+    }
+
+    /// LX 音源 / 音源插件升级：只接受比 `above` 更高档的
+    /// 地址（above 为 nil 时任意档都接受）。低档保底在手时
+    /// 这是拿到母带/无损的最后机会，不能跳过。
+    private static func upgrade(
+        song: Song, above: String?
+    ) async -> ResolvedStream? {
+        let floor = above.map { tokenRank($0) } ?? -1
+        if let lx = await LXSourceStore.shared.resolve(
+            song: song, aboveRank: floor),
+           tokenRank(lx.1) > floor {
+            return ResolvedStream(url: lx.0, source: "lx",
+                                  actualToken: lx.1)
+        }
+        if let source = await SodaPluginRegistry.shared.audioSourceURL(for: song),
+           tokenRank(source.1) > floor {
+            return ResolvedStream(url: source.0,
+                                  source: "audio-source-plugin",
+                                  actualToken: source.1)
+        }
+        return nil
     }
 
     /// Same-song search only, skipping the track's own line
@@ -769,15 +821,20 @@ struct NativeSourceProvider {
     }
 
     private static func target(for song: Song) -> Target {
+        // 插件歌曲 handle 是 plugin:<平台>:<原始id>，原生线
+        // 只能认原始 id；不剥前缀，插件低档时原生兜底必失败。
+        let handle = song.handle.hasPrefix("plugin:")
+            ? String(song.handle.split(separator: ":", maxSplits: 2).last ?? "")
+            : song.handle
         switch song.platform {
-        case .qq: return Target(line: .tx, id: song.handle, mediaMid: song.mediaMid, numericID: song.numericID)
-        case .kugou: return Target(line: .kg, id: song.handle.uppercased(), mediaMid: nil, numericID: nil)
-        case .qishui: return Target(line: .qs, id: song.handle, mediaMid: nil, numericID: nil)
-        case .bodian: return Target(line: .bd, id: song.handle, mediaMid: nil, numericID: nil)
-        case .kuwo: return Target(line: .kw, id: song.handle, mediaMid: nil, numericID: nil)
-        case .migu: return Target(line: .mg, id: song.handle, mediaMid: nil, numericID: nil, contentID: song.contentID)
+        case .qq: return Target(line: .tx, id: handle, mediaMid: song.mediaMid, numericID: song.numericID)
+        case .kugou: return Target(line: .kg, id: handle.uppercased(), mediaMid: nil, numericID: nil)
+        case .qishui: return Target(line: .qs, id: handle, mediaMid: nil, numericID: nil)
+        case .bodian: return Target(line: .bd, id: handle, mediaMid: nil, numericID: nil)
+        case .kuwo: return Target(line: .kw, id: handle, mediaMid: nil, numericID: nil)
+        case .migu: return Target(line: .mg, id: handle, mediaMid: nil, numericID: nil, contentID: song.contentID)
         case .spotify, .youtube: return Target(line: nil, id: nil, mediaMid: nil, numericID: nil)
-        case .netease: return Target(line: .wy, id: song.handle, mediaMid: nil, numericID: nil)
+        case .netease: return Target(line: .wy, id: handle, mediaMid: nil, numericID: nil)
         case .local: return Target(line: nil, id: nil, mediaMid: nil, numericID: nil)
         }
     }
@@ -814,12 +871,14 @@ struct NativeSourceProvider {
         // The track's own handle is excluded from the search
         // so the race never duplicates the native request.
         if !nativeOnly, !name.isEmpty, config.isEnabled("cross") {
-            return try await raceFirst([
+            // build183：不能先到先播。标准/320k 先回来要等
+            // 另一条线的更高档（最长 6 秒），无损以上只短等。
+            return try await raceBest([
                 native,
                 { try await crossResolve(
                     name: name, artist: artist, durationMS: durationMS,
                     token: token, excludeLine: line, excludeHandle: id) },
-            ])
+            ], wantedToken: token)
         }
         return try await native()
     }
@@ -1015,10 +1074,14 @@ struct NativeSourceProvider {
     }
 
     /// Tiered race: attempts are ordered highest tier first. A
-    /// lower tier that lands first is held up to 1.5 s for a higher
-    /// tier; a higher tier that fails outright releases the held
-    /// address at once. Highest quality wins without waiting out
-    /// a dead tier.
+    /// lower tier that lands first is held for a higher tier; a
+    /// higher tier that fails outright releases the held address
+    /// at once. build183: a standard/320k result (index >= 2)
+    /// is held up to 6 s — the QQ public line retries its master
+    /// tier at ~0.9 s / 2.7 s, and the old 800 ms hold let a fast
+    /// standard vkey address win before those retries landed.
+    /// Lossless-or-better in hand only waits the short hold, so
+    /// track switching does not stall for a maybe-master.
     private static func raceTiered(_ attempts: [Attempt]) async throws -> ResolvedStream {
         guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
         return try await withThrowingTaskGroup(
@@ -1033,26 +1096,36 @@ struct NativeSourceProvider {
             // Deadline sentinel: without it the loop blocks in
             // group.next() while a higher tier hangs, and the hold
             // deadline never releases the lower tier already in hand.
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(max(NativeSourceConfig.current.tierHoldMS, 0)) * 1_000_000)
-                return (-1, .failure(CancellationError()))
+            let shortHoldMS = max(NativeSourceConfig.current.tierHoldMS, 0)
+            let longHoldMS = max(shortHoldMS, 6000)
+            for holdMS in Set([shortHoldMS, longHoldMS]) {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(holdMS) * 1_000_000)
+                    return (-1, .failure(CancellationError()))
+                }
             }
             var held: (Int, ResolvedStream)?
             var pending = Set(attempts.indices)
             var lastError: Error = miss("解析失败")
-            let deadline = Date().addingTimeInterval(Double(NativeSourceConfig.current.tierHoldMS) / 1000)
+            let startedAt = Date()
+            func deadline() -> Date {
+                let holdMS = (held?.0 ?? 0) >= 2 ? longHoldMS : shortHoldMS
+                return startedAt.addingTimeInterval(Double(holdMS) / 1000)
+            }
             while !pending.isEmpty {
                 if let held, pending.allSatisfy({ $0 > held.0 }) {
                     group.cancelAll()
                     return held.1
                 }
-                if held != nil, Date() >= deadline {
+                if held != nil, Date() >= deadline() {
                     group.cancelAll()
                     return held!.1
                 }
                 guard let (index, result) = try await group.next() else { break }
                 if index < 0 {
-                    if let held { group.cancelAll(); return held.1 }
+                    if let held, Date() >= deadline() {
+                        group.cancelAll(); return held.1
+                    }
                     continue
                 }
                 pending.remove(index)
@@ -1074,6 +1147,83 @@ struct NativeSourceProvider {
                 }
             }
             if let held { return held.1 }
+            throw lastError
+        }
+    }
+
+    /// Best-tier race across routes (native vs cross-platform,
+    /// QQ public vs vkey): first success does NOT win. A result
+    /// at/above the wanted tier returns at once; lossless-or-
+    /// better waits only the short hold for something higher;
+    /// standard/320k waits up to 6 s while another route is
+    /// still trying for a higher tier. All routes finishing
+    /// releases the best in hand immediately.
+    private static func raceBest(
+        _ attempts: [Attempt], wantedToken: String
+    ) async throws -> ResolvedStream {
+        guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
+        if attempts.count == 1 { return try await attempts[0]() }
+        return try await withThrowingTaskGroup(
+            of: (Int, Result<ResolvedStream, Error>).self
+        ) { group in
+            for (index, attempt) in attempts.enumerated() {
+                group.addTask {
+                    do { return (index, .success(try await attempt())) }
+                    catch { return (index, .failure(error)) }
+                }
+            }
+            let shortHoldMS = max(NativeSourceConfig.current.tierHoldMS, 0)
+            let longHoldMS = max(shortHoldMS, 6000)
+            for holdMS in Set([shortHoldMS, longHoldMS]) {
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: UInt64(holdMS) * 1_000_000)
+                    return (-1, .failure(CancellationError()))
+                }
+            }
+            var best: ResolvedStream?
+            var pending = attempts.count
+            var lastError: Error = miss("解析失败")
+            let startedAt = Date()
+            func deadline() -> Date {
+                let rank = best.map { tokenRank($0.actualToken) } ?? 0
+                let holdMS = rank >= tokenRank("flac")
+                    ? shortHoldMS : longHoldMS
+                return startedAt.addingTimeInterval(Double(holdMS) / 1000)
+            }
+            while pending > 0 {
+                if let best, Date() >= deadline() {
+                    group.cancelAll()
+                    return best
+                }
+                guard let (index, result) = try await group.next() else { break }
+                if index < 0 {
+                    if let best, Date() >= deadline() {
+                        group.cancelAll(); return best
+                    }
+                    continue
+                }
+                pending -= 1
+                switch result {
+                case .success(let stream):
+                    if best == nil
+                        || tokenRank(stream.actualToken)
+                            > tokenRank(best!.actualToken) {
+                        best = stream
+                    }
+                    if tokenRank(stream.actualToken)
+                        >= tokenRank(wantedToken) {
+                        group.cancelAll()
+                        return stream
+                    }
+                case .failure(let error):
+                    if error is CancellationError, Task.isCancelled {
+                        group.cancelAll()
+                        throw CancellationError()
+                    }
+                    lastError = error
+                }
+            }
+            if let best { return best }
             throw lastError
         }
     }
@@ -1524,17 +1674,18 @@ struct NativeSourceProvider {
             }
             return try await raceTiered(attempts)
         }
-        // Anonymous vkey answers empty for paid songs, so holding
-        // the public line behind it only added the hedge delay to
-        // every track. Both start together; first full address
-        // wins. Order and switches come from the configuration.
+        // Both lines start together, but build183: the best
+        // tier wins, not the first address. Anonymous vkey
+        // answers standard fast for paid songs while the public
+        // line is still retrying master — first-wins played
+        // standard with master picked (2026-12-24 实测).
         let config = NativeSourceConfig.current
         let routes: [String: Attempt] = ["public": publicLine, "vkey": vkeyLine]
         let attempts = config.list("qqOrder", ["public", "vkey"])
             .filter { config.isEnabled($0) }
             .compactMap { routes[$0] }
         guard !attempts.isEmpty else { throw miss("解析线路暂时停用") }
-        return try await raceFirst(attempts)
+        return try await raceBest(attempts, wantedToken: token)
     }
 
     private static func qqPublicResolve(songID: String, token: String, durationMS: Int = 0) async throws -> ResolvedStream {
@@ -1595,12 +1746,19 @@ struct NativeSourceProvider {
                         _ = try await verified(
                             resolved, expectedDurationMS: durationMS,
                             declaredKbps: kbps.map(Double.init))
+                        // 上游可能嘴上答应高档、实际给 128k：
+                        // 有 kbps 就按 kbps 定档，徽标和升级
+                        // 判断才不会被假高档骗过去。
                         let actual: String
-                        switch quality {
-                        case 14: actual = "flac24bit"
-                        case 10: actual = "flac"
-                        case 8: actual = "320k"
-                        default: actual = "128k"
+                        if let kbps, kbps > 0, kbps < 500 {
+                            actual = kbps >= 256 ? "320k" : "128k"
+                        } else {
+                            switch quality {
+                            case 14: actual = "flac24bit"
+                            case 10: actual = "flac"
+                            case 8: actual = "320k"
+                            default: actual = "128k"
+                            }
                         }
                         return ResolvedStream(
                             url: resolved, source: "qq-public",

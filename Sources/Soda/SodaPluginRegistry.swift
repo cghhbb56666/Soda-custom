@@ -465,15 +465,22 @@ final class SodaPluginRegistry: ObservableObject {
             ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
         guard let text, let url = URL(string: text),
               url.scheme?.hasPrefix("http") == true else { return nil }
+        // 插件回传的实际档位优先：要了 master、实际给标准
+        // 时不能按 master 记账，否则升级线永远不会触发。
+        let returned = value["quality"]?.string ?? level
         let token: String
-        switch level {
+        switch returned {
         case "master", "atmos_plus", "atmos": token = "master"
         case "hires", "flac24bit": token = "flac24bit"
         case "lossless", "flac", "exhigh": token = "flac"
-        case "high", "320k": token = "320k"
+        case "high", "320k", "higher": token = "320k"
         default: token = "128k"
         }
-        playbackCache[song.id] = (url, token, Date())
+        // 低档不进缓存：否则 20 分钟内每次都先拿标准，
+        // 再白等一轮升级线。
+        if token != "128k" && token != "320k" {
+            playbackCache[song.id] = (url, token, Date())
+        }
         return (url, token)
     }
 
