@@ -659,7 +659,14 @@ struct NativeSourceProvider {
         // address that just died (expired token / dead CDN node):
         // fresh skips the cache read and overwrites the entry.
         if !fresh, let cached = await NativeSourceCache.shared.value(for: cacheKey) {
-            return cached
+            // build188: 旧版把标准/高音质结果按母带档缓存，
+            // 后面每次都直接播低档（聚合漫游 QQ 基本标准）。
+            // 所选无损以上时，缓存里的低档不算命中，重新解析。
+            if Self.tokenRank(token) < Self.tokenRank("flac")
+                || Self.tokenRank(cached.actualToken) >= Self.tokenRank("flac") {
+                return cached
+            }
+            await NativeSourceCache.shared.remove(for: cacheKey)
         }
         // A deterministic refusal (no line carries it, preview
         // only at this tier) is remembered briefly so repeat
@@ -676,7 +683,12 @@ struct NativeSourceProvider {
                 let stream = try await Self.withBudget(budgetMS: budgetMS) {
                     try await Self.resolveURL(line: target.line, id: target.id, token: token, mediaMid: target.mediaMid, numericID: target.numericID, contentID: target.contentID, name: song.name, artist: song.artist, durationMS: song.durationMS, imported: song.platform == .spotify || song.platform == .youtube)
                 }
-                await NativeSourceCache.shared.store(stream, for: cacheKey)
+                // build188: 低档结果不按所选高档缓存，只按
+                // 实际档位存，下次选母带还会重新问高档线。
+                if Self.tokenRank(token) < Self.tokenRank("flac")
+                    || Self.tokenRank(stream.actualToken) >= Self.tokenRank("flac") {
+                    await NativeSourceCache.shared.store(stream, for: cacheKey)
+                }
                 // Cache under the actual tier too: a later
                 // request at the tier this stream really is
                 // should hit it instead of resolving again.
@@ -918,14 +930,15 @@ struct NativeSourceProvider {
             }
             return try await hedged(
                 first: master,
-                second: { try await raceFirst([losslessParser] + rest) },
+                second: { try await raceBestTier([losslessParser] + rest, wantedToken: "flac") },
                 delayMS: config.wyLosslessHedgeMS)
         }
         let lossless = tokenRank(token) >= tokenRank("flac")
         return try await hedgedChain(
             attempts.map { $0.attempt },
             delayMS: lossless
-                ? config.wyLosslessHedgeMS : config.wyMirrorHedgeMS)
+                ? config.wyLosslessHedgeMS : config.wyMirrorHedgeMS,
+            wantedToken: token)
     }
 
     private static func nativeURL(
@@ -971,7 +984,8 @@ struct NativeSourceProvider {
                         platform: "kg", id: id.uppercased(),
                         level: level, expectedDurationMS: durationMS) }
                 },
-                delayMS: config.wyLosslessHedgeMS)
+                delayMS: config.wyLosslessHedgeMS,
+                wantedToken: tokenRank(token) > tokenRank("flac") ? "flac" : token)
         case .kw, .bd:
             // Bodian shares the KuWo catalog and its ids, so both
             // lines ask the same resolver.
@@ -1036,7 +1050,7 @@ struct NativeSourceProvider {
     /// 先到先播；低档先到暂存，最多等 3 秒看另一条能不能
     /// 给更高档，另一条失败立刻放行暂存的。不降音质。
     private static func raceBestTier(
-        _ attempts: [Attempt], wantedToken: String
+        _ attempts: [Attempt], wantedToken: String, graceMS: Int = 4000
     ) async throws -> ResolvedStream {
         guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
         let wanted = tokenRank(wantedToken)
@@ -1049,12 +1063,9 @@ struct NativeSourceProvider {
                     catch { return (index, .failure(error)) }
                 }
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                return (-1, .failure(CancellationError()))
-            }
             var held: ResolvedStream?
             var deadlinePassed = false
+            var graceStarted = false
             var pending = attempts.count
             var lastError: Error = miss("解析失败")
             while pending > 0 {
@@ -1076,6 +1087,18 @@ struct NativeSourceProvider {
                         || tokenRank(stream.actualToken)
                             > tokenRank(held!.actualToken) {
                         held = stream
+                    }
+                    // build188: 等待从低档到手那刻起算，不再
+                    // 从开跑起算 3 秒。QQ 母带档带重试本来就
+                    // 慢，旧算法低档先到、3 秒一到就把还在
+                    // 路上的母带取消掉，基本只剩标准音质。
+                    if !graceStarted, pending > 0 {
+                        graceStarted = true
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds: UInt64(max(graceMS, 0)) * 1_000_000)
+                            return (-1, .failure(CancellationError()))
+                        }
                     }
                     if pending == 0 || deadlinePassed {
                         group.cancelAll()
@@ -1116,7 +1139,9 @@ struct NativeSourceProvider {
     /// tier; a higher tier that fails outright releases the held
     /// address at once. Highest quality wins without waiting out
     /// a dead tier.
-    private static func raceTiered(_ attempts: [Attempt]) async throws -> ResolvedStream {
+    private static func raceTiered(
+        _ attempts: [Attempt], holdMS: Int? = nil
+    ) async throws -> ResolvedStream {
         guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
         return try await withThrowingTaskGroup(
             of: (Int, Result<ResolvedStream, Error>).self
@@ -1127,25 +1152,14 @@ struct NativeSourceProvider {
                     catch { return (index, .failure(error)) }
                 }
             }
-            // Deadline sentinel: without it the loop blocks in
-            // group.next() while a higher tier hangs, and the hold
-            // deadline never releases the lower tier already in hand.
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(max(NativeSourceConfig.current.tierHoldMS, 0)) * 1_000_000)
-                return (-1, .failure(CancellationError()))
-            }
             var held: (Int, ResolvedStream)?
             var pending = Set(attempts.indices)
             var lastError: Error = miss("解析失败")
-            let deadline = Date().addingTimeInterval(Double(NativeSourceConfig.current.tierHoldMS) / 1000)
+            var holdStarted = false
             while !pending.isEmpty {
                 if let held, pending.allSatisfy({ $0 > held.0 }) {
                     group.cancelAll()
                     return held.1
-                }
-                if held != nil, Date() >= deadline {
-                    group.cancelAll()
-                    return held!.1
                 }
                 guard let (index, result) = try await group.next() else { break }
                 if index < 0 {
@@ -1157,6 +1171,19 @@ struct NativeSourceProvider {
                 case .success(let url):
                     if index == 0 || held == nil || index < held!.0 {
                         held = (index, url)
+                    }
+                    // build188: 保留期从低档到手起算。旧算法
+                    // 从开跑起算 0.8 秒，QQ 14 档带重试必超，
+                    // 6 档标准先到就把母带档取消了。
+                    if !holdStarted, index > 0 {
+                        holdStarted = true
+                        let hold = holdMS
+                            ?? NativeSourceConfig.current.tierHoldMS
+                        group.addTask {
+                            try? await Task.sleep(
+                                nanoseconds: UInt64(max(hold, 0)) * 1_000_000)
+                            return (-1, .failure(CancellationError()))
+                        }
                     }
                     if index == 0 {
                         group.cancelAll()
@@ -1175,19 +1202,50 @@ struct NativeSourceProvider {
         }
     }
 
+    /// build188: 无损以上档先跑完，高音质/标准只在无损
+    /// 全失败后兜底。QQ 聚合漫游基本标准就是低档在
+    /// 同一竞速里先到、0.8 秒保留期一过就取消母带档。
+    /// 不降音质：低档永远等高档有了结论才出场。
+    private static func raceLosslessFirst(
+        _ tagged: [(actualToken: String, attempt: Attempt)],
+        wantedToken: String
+    ) async throws -> ResolvedStream {
+        let lossless = tagged.filter {
+            tokenRank($0.actualToken) >= tokenRank("flac")
+        }
+        let low = tagged.filter {
+            tokenRank($0.actualToken) < tokenRank("flac")
+        }
+        guard tokenRank(wantedToken) >= tokenRank("flac"),
+              !lossless.isEmpty, !low.isEmpty
+        else {
+            return try await raceTiered(tagged.map { $0.attempt }, holdMS: 2500)
+        }
+        do {
+            return try await raceTiered(lossless.map { $0.attempt }, holdMS: 2500)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return try await raceTiered(low.map { $0.attempt })
+        }
+    }
+
     /// The preferred attempt runs first; the second starts after the
     /// hedge delay unless the first already answered. Tier preference
     /// is kept without waiting out a slow server.
     private static func hedged(
-        first: @escaping Attempt, second: @escaping Attempt, delayMS: Int
+        first: @escaping Attempt, second: @escaping Attempt, delayMS: Int,
+        wantedToken: String = "master"
     ) async throws -> ResolvedStream {
-        try await raceFirst([
+        // build188: 按档位判胜，低档对冲先到也不能抢赢
+        // 还在路上的母带档。
+        try await raceBestTier([
             first,
             {
                 try await Task.sleep(nanoseconds: UInt64(delayMS) * 1_000_000)
                 return try await second()
             },
-        ])
+        ], wantedToken: wantedToken)
     }
 
     /// Ordered attempts staggered by the hedge delay: the
@@ -1197,10 +1255,24 @@ struct NativeSourceProvider {
     /// over to the backup at once instead of waiting out
     /// the stagger. First verified full stream wins.
     private static func hedgedChain(
-        _ attempts: [Attempt], delayMS: Int
+        _ attempts: [Attempt], delayMS: Int, wantedToken: String? = nil
     ) async throws -> ResolvedStream {
         guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
         if attempts.count == 1 { return try await attempts[0]() }
+        if let wantedToken {
+            // build188: 错峰启动照旧，但按实际档位判胜，
+            // 低档先到先暂存等高档，不再先到先得降档。
+            let staggered: [Attempt] = attempts.enumerated().map { index, attempt in
+                {
+                    if index > 0 {
+                        try await Task.sleep(
+                            nanoseconds: UInt64(delayMS * index) * 1_000_000)
+                    }
+                    return try await attempt()
+                }
+            }
+            return try await raceBestTier(staggered, wantedToken: wantedToken)
+        }
         return try await withThrowingTaskGroup(
             of: (Int, Result<ResolvedStream, Error>).self
         ) { group in
@@ -1416,7 +1488,9 @@ struct NativeSourceProvider {
                     kbps: Int(rate))
             }
         }
-        return try await raceTiered(attempts)
+        return try await raceTiered(
+            attempts,
+            holdMS: tokenRank(token) >= tokenRank("flac") ? 2500 : nil)
     }
 
     /// Parser line: a lossless address by NetEase id or KuGou
@@ -1599,8 +1673,15 @@ struct NativeSourceProvider {
                 brs.append(br)
             }
             let media = mediaMid ?? songmid
-            let attempts: [Attempt] = brs.map { br in
-                {
+            let tagged: [(actualToken: String, attempt: Attempt)] = brs.map { br in
+                let actual: String
+                switch br {
+                case "RS01": actual = "flac24bit"
+                case "F000": actual = "flac"
+                case "M800": actual = "320k"
+                default: actual = "128k"
+                }
+                return (actualToken: actual, attempt: {
                     guard let url = try await qqVkey(
                         songmid: songmid, mediaMid: media, br: br, guid: guid)
                     else {
@@ -1608,18 +1689,11 @@ struct NativeSourceProvider {
                     }
                     _ = try await verified(
                         url, expectedDurationMS: durationMS)
-                    let actual: String
-                    switch br {
-                    case "RS01": actual = "flac24bit"
-                    case "F000": actual = "flac"
-                    case "M800": actual = "320k"
-                    default: actual = "128k"
-                    }
                     return ResolvedStream(
                         url: url, source: "qq-vkey", actualToken: actual)
-                }
+                })
             }
-            return try await raceTiered(attempts)
+            return try await raceLosslessFirst(tagged, wantedToken: token)
         }
         // Anonymous vkey answers empty for paid songs, so holding
         // the public line behind it only added the hedge delay to
@@ -1631,7 +1705,13 @@ struct NativeSourceProvider {
             .filter { config.isEnabled($0) }
             .compactMap { routes[$0] }
         guard !attempts.isEmpty else { throw miss("解析线路暂时停用") }
-        return try await raceFirst(attempts)
+        // build188: 公开线/vkey 按档位判胜（QQ 封顶 Hi-Res），
+        // 一条线先回标准档不能取消另一条还在路上的母带档。
+        return try await raceBestTier(
+            attempts,
+            wantedToken: tokenRank(token) > tokenRank("flac24bit")
+                ? "flac24bit" : token,
+            graceMS: 2500)
     }
 
     private static func qqPublicResolve(songID: String, token: String, durationMS: Int = 0) async throws -> ResolvedStream {
@@ -1648,8 +1728,15 @@ struct NativeSourceProvider {
         where quality <= wanted && !qualities.contains(quality) {
             qualities.append(quality)
         }
-        let attempts: [Attempt] = qualities.map { quality in
-            {
+        let tagged: [(actualToken: String, attempt: Attempt)] = qualities.map { quality in
+            let actual: String
+            switch quality {
+            case 14: actual = "flac24bit"
+            case 10: actual = "flac"
+            case 8: actual = "320k"
+            default: actual = "128k"
+            }
+            return (actualToken: actual, attempt: {
                 // Risk control here is intermittent per song
                 // and per tier: the same request refused now
                 // succeeds seconds later. Spaced retries are
@@ -1692,13 +1779,6 @@ struct NativeSourceProvider {
                         _ = try await verified(
                             resolved, expectedDurationMS: durationMS,
                             declaredKbps: kbps.map(Double.init))
-                        let actual: String
-                        switch quality {
-                        case 14: actual = "flac24bit"
-                        case 10: actual = "flac"
-                        case 8: actual = "320k"
-                        default: actual = "128k"
-                        }
                         return ResolvedStream(
                             url: resolved, source: "qq-public",
                             actualToken: actual, kbps: kbps)
@@ -1712,9 +1792,9 @@ struct NativeSourceProvider {
                     }
                 }
                 throw lastError
-            }
+            })
         }
-        return try await raceTiered(attempts)
+        return try await raceLosslessFirst(tagged, wantedToken: token)
     }
 
     private static func qqSongDetail(
@@ -1933,7 +2013,8 @@ struct NativeSourceProvider {
         }
         return try await hedgedChain(
             levels.map { attempt(level: $0) },
-            delayMS: config.wyLosslessHedgeMS)
+            delayMS: config.wyLosslessHedgeMS,
+            wantedToken: tokenRank(token) > tokenRank("flac") ? "flac" : token)
     }
 
     // MARK: - Qishui line
@@ -2080,7 +2161,8 @@ struct NativeSourceProvider {
             }
         }
         return try await hedgedChain(
-            attempts, delayMS: config.crossHedgeMS)
+            attempts, delayMS: config.crossHedgeMS,
+            wantedToken: tokenRank(token) > tokenRank("flac") ? "flac" : token)
     }
 
     // MARK: - Same-song search
@@ -2239,7 +2321,9 @@ struct NativeSourceProvider {
                             durationMS: candidate.song.durationMS)
                     }
                 }
-            return try await raceFirst(attempts)
+            // build188: 候选按实际档位判胜，标准档候选
+            // 先回也不能抢赢还在解析的母带候选。
+            return try await raceBestTier(attempts, wantedToken: token)
         }
 
         let neteaseSearch: Attempt = {
@@ -2311,7 +2395,7 @@ struct NativeSourceProvider {
             guard !attempts.isEmpty else {
                 throw miss("没有找到同一首歌", kind: .notFound)
             }
-            return try await raceFirst(attempts)
+            return try await raceBestTier(attempts, wantedToken: token)
         }
         // Identity cache first: handles learned from earlier
         // matches resolve directly, hedged against the search
@@ -2352,7 +2436,7 @@ struct NativeSourceProvider {
                 durationMS: durationMS, token: token,
                 excludeLine: excludeLine, excludeHandle: excludeHandle)
         }
-        return try await raceFirst(waves)
+        return try await raceBestTier(waves, wantedToken: token)
     }
 
     /// Credited names split on every separator catalogs use,
