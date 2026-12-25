@@ -794,7 +794,12 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     /// 漫游：点开直放。推荐流优先，其次首页栏目歌曲/歌单。
-    func roamingSongs(platformID: String) async -> [Song] {
+    /// quick=true 是聚合漫游专用（build185）：单平台够 8 首就
+    /// 立刻返回开播，不等推荐/首页补歌整条串行链走完。原来
+    /// 聚合也走完整链，8 秒超时一到整批丢弃，六个平台一起
+    /// 慢就一首都拉不到（2026-12-25 实测弹窗）。补歌链只在
+    /// 几乎没歌时才走。
+    func roamingSongs(platformID: String, quick: Bool = false) async -> [Song] {
         // 每次打乱再播：插件拉回的列表顺序固定（Apple Music 实测），
         // 不打乱就每次点漫游都是同一首起播。英文歌屏蔽，过滤后太少
         // 就去首页补中文歌，不能只剩一首反复播。
@@ -804,32 +809,38 @@ final class SodaPluginRegistry: ObservableObject {
         let fm = await recommendationSongs(platformID: platformID,
                                            member: "getPersonalFm")
         Self.collectNonEnglish(fm, into: &result, seen: &seen, target: target)
+        if quick && result.count >= 8 { return result.shuffled() }
         if result.count < 15 {
             let recommended = await recommendedSongs(platformID: platformID)
             Self.collectNonEnglish(recommended, into: &result, seen: &seen, target: target)
         }
+        if quick && result.count >= 8 { return result.shuffled() }
         if result.count < 15 {
             await supplementNonEnglish(platformID: platformID, into: &result,
-                                       seen: &seen, target: target)
+                                       seen: &seen,
+                                       target: quick ? 15 : target)
         }
         // 全平台一首中文歌都补不到时才退回原列表，免得点了没反应。
         if result.isEmpty { return fm.shuffled() }
         return result.shuffled()
     }
 
-    /// 聚合漫游专用拉歌：单平台最多等 8 秒（build184）。漫游/每日内部
-    /// 是串行链（漫游流→推荐→首页补歌→逐个歌单），每步插件
-    /// 调用上限 20 秒，一个平台慢就能拖几分钟；聚合漫游等
-    /// 全部平台拉完才播，表现为点开一直卡（build176 实测）。
-    /// 超时就放弃这个平台这一批，其它平台先播。
+    /// 聚合漫游专用拉歌：单平台最多等 15 秒（build185 放回，
+    /// build184 砍到 8 秒后六平台并行全超时、一首都拉不到）。
+    /// 漫游/每日走 quick 快速路：够 8 首立刻返回，不等补歌
+    /// 串行链；先到先播，后到的交错进队列，队列满 60 就
+    /// 取消还没回来的（SodaPluginViews），慢平台不会久抢
+    /// 播放带宽。超时就放弃这个平台这一批，其它平台先播。
     func aggregateSongs(platformID: String, daily: Bool) async -> [Song] {
         await withTaskGroup(of: [Song]?.self) { group in
             group.addTask { @MainActor in
-                daily ? await self.dailySongs(platformID: platformID)
-                      : await self.roamingSongs(platformID: platformID)
+                daily ? await self.dailySongs(platformID: platformID,
+                                              quick: true)
+                      : await self.roamingSongs(platformID: platformID,
+                                                quick: true)
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 8_000_000_000) // build184: 后到平台别久抢播放带宽
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
                 return nil
             }
             let first = await group.next() ?? nil
@@ -841,14 +852,15 @@ final class SodaPluginRegistry: ObservableObject {
     /// 每日：进列表自己挑，和漫游不是一回事。每日推荐优先，
     /// 英文歌屏蔽后不够一页（Apple 实测只剩 1 首）就去首页
     /// 栏目/华语歌单补中文歌，凑够再显示。
-    func dailySongs(platformID: String) async -> [Song] {
+    func dailySongs(platformID: String, quick: Bool = false) async -> [Song] {
         var result: [Song] = []
         var seen = Set<String>()
         let target = 30
         let daily = await recommendationSongs(platformID: platformID,
                                               member: "getDailySongs")
         Self.collectNonEnglish(daily, into: &result, seen: &seen, target: target)
-        if result.count >= 15 { return result }
+        // build185: 聚合漫游快速路，够 8 首就先播，不走补歌链。
+        if result.count >= (quick ? 8 : 15) { return result }
         let shelves = await homeShelves(onlyPlatformID: platformID)
         for shelf in shelves where shelf.title.contains("每日")
             || shelf.title.contains("日推") || shelf.title.lowercased().contains("daily") {
