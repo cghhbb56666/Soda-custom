@@ -51,6 +51,34 @@ final class SodaPluginRegistry: ObservableObject {
     /// 手动点歌 clearFailureMemory 会清掉，可立即重试。
     private var playbackFailures: [String: Date] = [:]
     func clearPlaybackFailures() { playbackFailures.removeAll() }
+    /// build190: 插件取流在途共享。以前预解析问到一半用户
+    /// 切到这首，start() 把预解析取消、插件调用被 finish
+    /// 成 cancelled，切歌又从头问一遍串行档位——切歌卡
+    /// 的主因之一。现在同一首歌只问一次，预解析和切歌
+    /// 共用同一个任务，谁取消都不杀底层解析，结果照样
+    /// 进缓存。
+    private var playbackInFlight: [String: (UUID, Task<(URL, String)?, Never>)] = [:]
+
+    /// 已缓存的插件地址（不触发解析），给并行竞速做快速判定。
+    func cachedPlaybackURL(for song: Song) -> (URL, String)? {
+        guard let cached = playbackCache[song.id],
+              Date().timeIntervalSince(cached.2) < 1200,
+              cached.1 != "320k", cached.1 != "128k"
+        else { return nil }
+        return (cached.0, cached.1)
+    }
+
+    /// 插件这条线现在肯定给不了（刚失败过/没这首的插件
+    /// 条目），竞速时不用等它，直接走原生线。
+    func playbackUnavailable(for song: Song) -> Bool {
+        if recentlyFailed(song.id) { return true }
+        guard let (platformID, _) = Self.pluginItems[song.id],
+              platformID != "applemusic",
+              let platform = platform(id: platformID), platform.enabled,
+              registration(for: platform)?.has("playback.audio@1", "getAudioSource") == true
+        else { return true }
+        return false
+    }
     private func recentlyFailed(_ key: String) -> Bool {
         guard let at = playbackFailures[key] else { return false }
         return Date().timeIntervalSince(at) < 45
@@ -456,11 +484,28 @@ final class SodaPluginRegistry: ObservableObject {
     /// 问三遍同一个母带请求。总预算 24 秒，首档最多等 14 秒，
     /// 快速报错就马上降档；哪档成功徽标就显示哪档，不冒充母带。
     func playbackURL(for song: Song, fresh: Bool = false) async -> (URL, String)? {
-        if !fresh, let cached = playbackCache[song.id],
-           Date().timeIntervalSince(cached.2) < 1200,
-           cached.1 != "320k", cached.1 != "128k" {
-            return (cached.0, cached.1)
+        if !fresh, let cached = cachedPlaybackURL(for: song) {
+            return cached
         }
+        // build190: 在途共享（见 playbackInFlight）。fresh
+        // 恢复也加入在途任务——它还没返回，不可能是刚死
+        // 掉的那个地址；等它有结论后下一次 fresh 再重问。
+        if let (_, task) = playbackInFlight[song.id] {
+            return await task.value
+        }
+        let id = UUID()
+        let task = Task { @MainActor in
+            await self.playbackURLUncached(for: song, fresh: fresh)
+        }
+        playbackInFlight[song.id] = (id, task)
+        let result = await task.value
+        if playbackInFlight[song.id]?.0 == id {
+            playbackInFlight[song.id] = nil
+        }
+        return result
+    }
+
+    private func playbackURLUncached(for song: Song, fresh: Bool) async -> (URL, String)? {
         if recentlyFailed(song.id) { return nil }
         await ensureReady()
         guard let (platformID, item) = Self.pluginItems[song.id],

@@ -646,13 +646,11 @@ struct NativeSourceProvider {
             return ResolvedStream(
                 url: local, source: "local", actualToken: token)
         }
-        // 插件歌曲先走插件取流（最高档优先，不降音质）；
-        // 拿不到再走 Soda 原生线跨平台兜底。
-        if song.handle.hasPrefix("plugin:"),
-           let plugin = await SodaPluginRegistry.shared.playbackURL(for: song, fresh: fresh) {
-            return ResolvedStream(url: plugin.0, source: "plugin",
-                                  actualToken: plugin.1)
-        }
+        // build190: 原生线解析抽成闭包，跟插件线并行竞速
+        // （见函数尾）。以前插件串行逐档问完（最长 24 秒）
+        // 才轮到原生线，切歌干等；现在两条线一起跑、按
+        // 实际档位判胜，低档暂存等高档有结论，不降音质。
+        let nativeResolve: Attempt = {
         let target = Self.target(for: song)
         let cacheKey = Self.cacheKey(target: target, token: token, song: song)
         // Recovery after a mid-song drop must not reuse the same
@@ -718,6 +716,35 @@ struct NativeSourceProvider {
             }
             throw error
         }
+        }
+        guard song.handle.hasPrefix("plugin:") else {
+            return try await nativeResolve()
+        }
+        // 插件地址已缓存：直接播，不白跑原生线（跟旧行为
+        // 一致，缓存里都是无损以上）。
+        if !fresh,
+           let cached = await SodaPluginRegistry.shared.cachedPlaybackURL(for: song) {
+            return ResolvedStream(url: cached.0, source: "plugin",
+                                  actualToken: cached.1)
+        }
+        // 插件线肯定给不了：不等它，原生线直接上。
+        if await SodaPluginRegistry.shared.playbackUnavailable(for: song) {
+            return try await nativeResolve()
+        }
+        // 插件领跑、原生线 0.8 秒后加入竞速：插件快（缓存/
+        // 母带秒回）时原生线根本不启动；插件串行逐档慢等
+        // 时原生母带/无损线并行抢。raceBestTier 按实际档
+        // 位判胜，低档不能取消还在路上的高档线。
+        return try await Self.hedged(
+            first: {
+                guard let plugin = await SodaPluginRegistry.shared
+                    .playbackURL(for: song, fresh: fresh)
+                else { throw Self.miss("插件取流失败") }
+                return ResolvedStream(url: plugin.0, source: "plugin",
+                                      actualToken: plugin.1)
+            },
+            second: nativeResolve,
+            delayMS: 800, wantedToken: token)
     }
 
     /// Same-song search only, skipping the track's own line

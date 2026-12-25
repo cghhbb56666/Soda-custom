@@ -1056,7 +1056,15 @@ final class Player: ObservableObject {
         cancelMix(advanceIfEnded: false)
         // build176: 切歌优先——后台预解析立刻让路，
         // 不跟正在起播的歌抢插件/网络（切歌更卡的来源之一）。
-        prefetchTask?.cancel(); prefetchTask = nil
+        // build190: 例外是正切到预解析中的那首——取消了
+        // 它就得从头再问一遍插件/线路。留着它跑完进缓存，
+        // 本次解析靠在途共享（插件）/ResolveGate（原生）
+        // 直接接上同一趟解析。
+        if !prefetchTargetIDs.contains(song.id) {
+            prefetchTask?.cancel(); prefetchTask = nil
+            prefetchTargetIDs = []
+            prefetchGeneration += 1
+        }
         if preparedNextID != song.id {
             clearPreparedNext()
         } else if preparedNextPlayer == nil {
@@ -2072,6 +2080,10 @@ final class Player: ObservableObject {
     private var prefetchedID: String?
     private var prefetchedAt: [String: Date] = [:]
     private var prefetchTask: Task<Void, Never>?
+    /// build190: 本轮预解析的目标歌单，start() 靠它判断
+    /// 切到的歌是不是正在备的那首（是就不取消预解析）。
+    private var prefetchTargetIDs: Set<String> = []
+    private var prefetchGeneration = 0
     /// Racing + cache: resolve the next song early (address lands
     /// in the persistent cache) and warm its first bytes, so the
     /// switch is instant.
@@ -2107,8 +2119,12 @@ final class Player: ObservableObject {
         // (prepared deck handover + next resolve + artwork)
         // is the heaviest moment: never start the 30-song
         // pre-resolve in the last stretch of a song.
-        guard isPlaying, duration > 0, position >= 8, bufferedAhead() >= 20, // build184: 起播头 8 秒和缓冲薄时不预解析，先保当前歌
-              duration - position > 30,
+        // build190: 门槛放宽——旧门槛（播满 8 秒+缓冲 20
+        // 秒）下快速切歌时下一首永远没备好，每次现解析。
+        // 出声 2 秒、缓冲 8 秒就开始备；预解析跟当前歌
+        // 抢网络时 lane 内还有 bufferedAhead<12 让路检查。
+        guard isPlaying, duration > 0, position >= 2, bufferedAhead() >= 8,
+              duration - position > 20,
               prefetchTask == nil, prepareTask == nil,
               let current, queue.count > 1,
               let idx = queue.firstIndex(where: { $0.id == current.id })
@@ -2145,20 +2161,30 @@ final class Player: ObservableObject {
             }
         }
         prefetchedID = targets.first?.id
+        prefetchTargetIDs = Set(targets.map(\.id))
+        prefetchGeneration += 1
+        let generation = prefetchGeneration
         let quality = quality
         let lanes = [targets] // build176: 单道顺序解析，不并行打插件
         prefetchTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.prefetchTask = nil }
+            defer {
+                // 被切歌取消的旧任务收尾时不能清掉新一轮
+                // 预解析的引用。
+                if self.prefetchGeneration == generation {
+                    self.prefetchTask = nil
+                    self.prefetchTargetIDs = []
+                }
+            }
             await withTaskGroup(of: Void.self) { group in
                 for (laneIndex, lane) in lanes.enumerated() where !lane.isEmpty {
                     group.addTask { @MainActor [weak self] in
                         for (position, target) in lane.enumerated() {
                             guard let self, !Task.isCancelled else { return }
                             if self.starting
-                                || self.bufferedAhead() < 12
+                                || self.bufferedAhead() < 6 // build190: 跟放宽后的启动门槛对齐，缓冲真薄了才让路
                                 || (self.duration > 0
-                                    && self.duration - self.position < 20) {
+                                    && self.duration - self.position < 15) {
                                 // 当前歌缓冲变薄就让路，
                                 // 这首不记已备，之后再排。
                                 continue
