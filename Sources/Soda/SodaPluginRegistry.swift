@@ -44,6 +44,17 @@ final class SodaPluginRegistry: ObservableObject {
     /// 实测切歌慢）；地址一般能用一阵，缓存 20 分钟，恢复重
     /// 解析（fresh）时绕过并覆盖。下一首预解析也靠它命中。
     private var playbackCache: [String: (URL, String, Date)] = [:]
+    /// build186: 插件取流失败记忆（song.id -> 失败时间）。
+    /// 播放器降级阶梯每一档都会重走 resolveDetailed，而插件
+    /// 请求跟档位无关，失败后 45 秒内直接跳过插件走原生线，
+    /// 不再同一首歌白等三轮（2026-12-25 汽水卡 0:00 实测）。
+    /// 手动点歌 clearFailureMemory 会清掉，可立即重试。
+    private var playbackFailures: [String: Date] = [:]
+    func clearPlaybackFailures() { playbackFailures.removeAll() }
+    private func recentlyFailed(_ key: String) -> Bool {
+        guard let at = playbackFailures[key] else { return false }
+        return Date().timeIntervalSince(at) < 45
+    }
 
     /// 用户自调的平台顺序（插件页拖动排序），首页卡片跟着这个顺序。
     private var customOrder: [String] {
@@ -440,11 +451,16 @@ final class SodaPluginRegistry: ObservableObject {
     }
 
     /// 插件取流：最高档优先（master 起），拿不到返回 nil 走 Soda 原生线兜底。
+    /// build186: 母带档失败（这首没母带/插件母带线报错）立刻在
+    /// 同一插件降一档再试，而不是整首放弃、再被播放器阶梯重复
+    /// 问三遍同一个母带请求。总预算 24 秒，首档最多等 14 秒，
+    /// 快速报错就马上降档；哪档成功徽标就显示哪档，不冒充母带。
     func playbackURL(for song: Song, fresh: Bool = false) async -> (URL, String)? {
         if !fresh, let cached = playbackCache[song.id],
            Date().timeIntervalSince(cached.2) < 1200 {
             return (cached.0, cached.1)
         }
+        if recentlyFailed(song.id) { return nil }
         await ensureReady()
         guard let (platformID, item) = Self.pluginItems[song.id],
               platformID != "applemusic", // DRM 只有试听，走原生跨平台匹配
@@ -456,30 +472,46 @@ final class SodaPluginRegistry: ObservableObject {
             .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
         let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                      "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
-        let level = order.first { declared.contains($0) } ?? "master"
-        guard let value = try? await runtime.invoke(
-            source: platform.id, capability: "playback.audio@1",
-            member: "getAudioSource", [item, .string(level)], timeout: 20) // build185: 退回插件优先串行取流，母带线给足时间（184 竞速低档抢赢+每首多等）
-        else { return nil }
-        let text = value["url"]?.string ?? value["address"]?.string
-            ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
-        guard let text, let url = URL(string: text),
-              url.scheme?.hasPrefix("http") == true else { return nil }
-        let token: String
-        switch level {
-        case "master", "atmos_plus", "atmos": token = "master"
-        case "hires", "flac24bit": token = "flac24bit"
-        case "lossless", "flac", "exhigh": token = "flac"
-        case "high", "320k": token = "320k"
-        default: token = "128k"
+        var levels = order.filter { declared.contains($0) }
+        if levels.isEmpty { levels = ["master"] }
+        let deadline = Date().addingTimeInterval(24)
+        for (index, level) in levels.enumerated() {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining >= 2 else { break }
+            let cap = index == 0 ? min(remaining, 14) : remaining
+            guard let value = try? await runtime.invoke(
+                source: platform.id, capability: "playback.audio@1",
+                member: "getAudioSource", [item, .string(level)],
+                timeout: cap)
+            else { continue }
+            let text = value["url"]?.string ?? value["address"]?.string
+                ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
+            guard let text, let url = URL(string: text),
+                  url.scheme?.hasPrefix("http") == true else { continue }
+            let returned = value["quality"]?.string
+            let effective = (returned.map { order.contains($0) || $0 == "higher" } ?? false)
+                ? returned! : level
+            let token: String
+            switch effective {
+            case "master", "atmos_plus", "atmos": token = "master"
+            case "hires", "flac24bit": token = "flac24bit"
+            case "lossless", "flac", "exhigh": token = "flac"
+            case "high", "320k", "higher": token = "320k"
+            default: token = "128k"
+            }
+            playbackCache[song.id] = (url, token, Date())
+            playbackFailures[song.id] = nil
+            return (url, token)
         }
-        playbackCache[song.id] = (url, token, Date())
-        return (url, token)
+        playbackFailures[song.id] = Date()
+        return nil
     }
 
     /// 音源插件兜底：平台插件和 Soda 原生线都拿不到流时，
     /// 把歌曲交给只做解析的音源插件（如映匣），最高档优先。
     func audioSourceURL(for song: Song) async -> (URL, String)? {
+        // build186: 跟 playbackURL 一样记失败，阶梯低档不再重复等。
+        if recentlyFailed("src|" + song.id) { return nil }
         await ensureReady()
         let rawID: String
         if let (platformID, item) = Self.pluginItems[song.id] {
@@ -513,26 +545,36 @@ final class SodaPluginRegistry: ObservableObject {
                 .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
             let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                          "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
-            let level = order.first { declared.contains($0) } ?? "lossless"
-            guard let value = try? await runtime.invoke(
-                source: platform.id, capability: "playback.audio@1",
-                member: "getAudioSource", [item, .string(level)], timeout: 12) // build184: 兜底也不拖半分钟
-            else { continue }
-            let text = value["url"]?.string ?? value["address"]?.string
-                ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
-            guard let text, let url = URL(string: text),
-                  url.scheme?.hasPrefix("http") == true else { continue }
-            let returned = value["quality"]?.string ?? level
-            let token: String
-            switch returned {
-            case "master", "atmos_plus", "atmos": token = "master"
-            case "hires", "flac24bit": token = "flac24bit"
-            case "lossless", "flac", "exhigh": token = "flac"
-            case "high", "320k", "higher": token = "320k"
-            default: token = "128k"
+            var levels = order.filter { declared.contains($0) }
+            if levels.isEmpty { levels = ["lossless"] }
+            // build186: 最高档失败同插件降档再试，总预算 12 秒。
+            let deadline = Date().addingTimeInterval(12)
+            for level in levels {
+                let remaining = deadline.timeIntervalSinceNow
+                guard remaining >= 2 else { break }
+                guard let value = try? await runtime.invoke(
+                    source: platform.id, capability: "playback.audio@1",
+                    member: "getAudioSource", [item, .string(level)],
+                    timeout: remaining)
+                else { continue }
+                let text = value["url"]?.string ?? value["address"]?.string
+                    ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string
+                guard let text, let url = URL(string: text),
+                      url.scheme?.hasPrefix("http") == true else { continue }
+                let returned = value["quality"]?.string ?? level
+                let token: String
+                switch returned {
+                case "master", "atmos_plus", "atmos": token = "master"
+                case "hires", "flac24bit": token = "flac24bit"
+                case "lossless", "flac", "exhigh": token = "flac"
+                case "high", "320k", "higher": token = "320k"
+                default: token = "128k"
+                }
+                playbackFailures["src|" + song.id] = nil
+                return (url, token)
             }
-            return (url, token)
         }
+        playbackFailures["src|" + song.id] = Date()
         return nil
     }
 

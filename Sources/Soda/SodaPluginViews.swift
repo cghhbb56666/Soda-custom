@@ -370,7 +370,7 @@ struct CodaCardsSection: View {
     /// append=false 立即开始/换一批（替换队列），true 续播一批
     /// （追加到当前队列后面，不打断正在播的歌）。每平台按设置页
     /// 选的推荐来源取歌：智能漫游走漫游流，每日推荐走每日。
-    private func startAggregateRoaming(append: Bool = false) {
+    private func startAggregateRoaming(append: Bool = false, retried: Bool = false) {
         guard busyCard == nil else { return }
         let platforms = aggregatePlatforms
         guard !platforms.isEmpty else {
@@ -476,7 +476,14 @@ struct CodaCardsSection: View {
                     ? "已续播一批 \(appendedCount) 首"
                     : "这一批和队列里重复了，再点一次续播"
             } else if !started {
-                message = "聚合漫游没拉到歌，先确认各平台插件已登录再试"
+                // build186: 没拉到歌先自动重试一次，不弹长提示；
+                // 还不行才短提示一句。
+                if !retried {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    startAggregateRoaming(append: false, retried: true)
+                } else {
+                    message = "聚合漫游没拉到歌，再点一次试试"
+                }
             }
         }
     }

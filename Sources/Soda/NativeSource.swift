@@ -584,9 +584,10 @@ struct NativeSourceProvider {
     /// failure surfaces, instead of serial timeouts stacking
     /// into half a minute of silence.
     private static func withBudget(
+        budgetMS overrideMS: Int? = nil,
         _ attempt: @escaping Attempt
     ) async throws -> ResolvedStream {
-        let budgetMS = NativeSourceConfig.current.resolveBudgetMS
+        let budgetMS = overrideMS ?? NativeSourceConfig.current.resolveBudgetMS
         return try await withThrowingTaskGroup(of: ResolvedStream.self) { group in
             group.addTask { try await attempt() }
             group.addTask {
@@ -638,7 +639,8 @@ struct NativeSourceProvider {
     }
 
     func resolveDetailed(
-        song: Song, token: String = "flac24bit", fresh: Bool = false
+        song: Song, token: String = "flac24bit", fresh: Bool = false,
+        budgetMS: Int? = nil
     ) async throws -> ResolvedStream {
         if song.hasLocalFile, let local = song.localFileURL {
             return ResolvedStream(
@@ -671,7 +673,7 @@ struct NativeSourceProvider {
                 key: cacheKey + (fresh ? "|fresh" : "")
             ) {
             do {
-                let stream = try await Self.withBudget {
+                let stream = try await Self.withBudget(budgetMS: budgetMS) {
                     try await Self.resolveURL(line: target.line, id: target.id, token: token, mediaMid: target.mediaMid, numericID: target.numericID, contentID: target.contentID, name: song.name, artist: song.artist, durationMS: song.durationMS, imported: song.platform == .spotify || song.platform == .youtube)
                 }
                 await NativeSourceCache.shared.store(stream, for: cacheKey)
@@ -714,13 +716,13 @@ struct NativeSourceProvider {
     }
 
     func resolveCrossDetailed(
-        song: Song, token: String
+        song: Song, token: String, budgetMS: Int? = nil
     ) async throws -> ResolvedStream {
         let target = Self.target(for: song)
         let key = "cross|" + Self.cacheKey(
             target: target, token: token, song: song)
         return try await ResolveGate.shared.run(key: key) {
-            try await Self.withBudget {
+            try await Self.withBudget(budgetMS: budgetMS) {
                 try await Self.crossResolve(
                     name: song.name, artist: song.artist,
                     durationMS: song.durationMS, token: token,
@@ -751,6 +753,10 @@ struct NativeSourceProvider {
         Task {
             await NativeSourceCache.shared.clearNegative()
             await HostGate.shared.clearCooldowns()
+        }
+        // build186: 手动点歌也清插件取流失败记忆，立即重试。
+        Task { @MainActor in
+            SodaPluginRegistry.shared.clearPlaybackFailures()
         }
     }
 

@@ -1141,7 +1141,9 @@ final class Player: ObservableObject {
                 url = cached
             } else if crossOnly {
                 let stream = try await resolver.resolveCrossDetailed(
-                    song: song, token: startQuality.rawValue)
+                    song: song, token: startQuality.rawValue,
+                    // build186: 降级档预算砍半，播不了就快点跳下一首。
+                    budgetMS: fallbackStep > 0 ? 8000 : nil)
                 url = stream.url
                 activePlatformName = Self.platformDisplayName(
                     source: stream.source, song: song)
@@ -1153,7 +1155,8 @@ final class Player: ObservableObject {
                 }
             } else {
                 let stream = try await resolver.resolveDetailed(
-                    song: song, token: startQuality.rawValue, fresh: fresh)
+                    song: song, token: startQuality.rawValue, fresh: fresh,
+                    budgetMS: fallbackStep > 0 ? 8000 : nil)
                 url = stream.url
                 activePlatformName = Self.platformDisplayName(
                     source: stream.source, song: song)
