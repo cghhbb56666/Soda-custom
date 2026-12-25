@@ -101,7 +101,7 @@ enum LineConfigSignature {
 /// the published configuration, so a fresh install works before
 /// the first update check.
 struct NativeSourceConfig: Codable, Sendable {
-    var version: Int = 12
+    var version: Int = 13
     var matchTier1Seconds: Int = 5
     var matchTier2Seconds: Int = 8
     /// Third match tier: exact title + exact artist + same
@@ -112,7 +112,7 @@ struct NativeSourceConfig: Codable, Sendable {
     /// Hard ceiling for one whole resolve, all lines and
     /// hedges included, so a dead route can never leave the
     /// listener waiting through serial timeouts.
-    var resolveBudgetMS: Int = 15000
+    var resolveBudgetMS: Int = 22000
     var artistMode: String = "exact"
     var hedgeFastMS: Int = 350
     var hedgeNormalMS: Int = 700
@@ -208,7 +208,7 @@ struct NativeSourceConfig: Codable, Sendable {
     var enabled: [String: Bool] = [
         "wy": true, "tx": true, "kg": true, "kw": true,
         "qs": true, "bd": true, "mg": true,
-        "cross": true, "imported": true, "bili": true,
+        "cross": true, "imported": true, "bili": false,
         "public": true, "vkey": true, "mirror": true, "parser": true, "meting": true,
         "searchWy": true, "searchTx": true, "searchKg": true,
         "legacySearch": true, "hot": true,
@@ -1092,11 +1092,23 @@ struct NativeSourceProvider {
                     // 从开跑起算 3 秒。QQ 母带档带重试本来就
                     // 慢，旧算法低档先到、3 秒一到就把还在
                     // 路上的母带取消掉，基本只剩标准音质。
-                    if !graceStarted, pending > 0 {
+                    // build189: 暂存的是标准/高音质、所选是
+                    // 无损以上时不设保留期——低档永远不能
+                    // 取消还在解析的无损/母带线（汽水歌跳
+                    // B站标准、QQ基本标准就是这么来的）。
+                    // 等其它线全部有结论才放行低档。
+                    // 暂存已是无损、只差母带时保留 7 秒，
+                    // 母带线带重试，4 秒不够。
+                    let heldRank = tokenRank(held!.actualToken)
+                    if !graceStarted, pending > 0,
+                       heldRank >= tokenRank("flac")
+                        || wanted < tokenRank("flac") {
                         graceStarted = true
+                        let grace = heldRank >= tokenRank("flac")
+                            ? max(graceMS, 7000) : graceMS
                         group.addTask {
                             try? await Task.sleep(
-                                nanoseconds: UInt64(max(graceMS, 0)) * 1_000_000)
+                                nanoseconds: UInt64(max(grace, 0)) * 1_000_000)
                             return (-1, .failure(CancellationError()))
                         }
                     }
@@ -1219,10 +1231,12 @@ struct NativeSourceProvider {
         guard tokenRank(wantedToken) >= tokenRank("flac"),
               !lossless.isEmpty, !low.isEmpty
         else {
-            return try await raceTiered(tagged.map { $0.attempt }, holdMS: 2500)
+            return try await raceTiered(tagged.map { $0.attempt }, holdMS: 7000)
         }
         do {
-            return try await raceTiered(lossless.map { $0.attempt }, holdMS: 2500)
+            // build189: 无损组内母带/Hi-Res 带重试，保留期
+            // 2.5 秒会让普通无损先到就取消母带档（母带少）。
+            return try await raceTiered(lossless.map { $0.attempt }, holdMS: 7000)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -2584,11 +2598,16 @@ struct NativeSourceProvider {
                         durationMS: entry.song.durationMS)
                 }
             }
-            do { return try await raceFirst(attempts) }
+            // build189: 按实际档位判胜，标准档候选先回
+            // 不能取消还在解析的无损候选。
+            do { return try await raceBestTier(attempts, wantedToken: token) }
             catch is CancellationError { throw CancellationError() }
             catch { lastError = error }
         }
-        if config.isEnabled("bili"),
+        // build189: 选无损/母带时不许跳 B站标准音质兜底，
+        // 拿不到就失败静默跳下一首（用户定死不降音质）。
+        if tokenRank(token) < tokenRank("flac"),
+           config.isEnabled("bili"),
            let stream = try? await bilibiliResolve(
             cleanName: cleanName,
             artists: splitArtists(artist),
@@ -2689,14 +2708,15 @@ struct NativeSourceProvider {
                         durationMS: song.durationMS)
                 }
             }
-            do { return try await raceFirst(attempts) }
+            do { return try await raceBestTier(attempts, wantedToken: token) }
             catch is CancellationError { throw CancellationError() }
             catch { lastError = error }
         }
         // Songs the mainland catalogs do not carry at all (the
         // imported playlist is often exactly those) still sit on
         // Bilibili as uploads; its audio stream is the last line.
-        if NativeSourceConfig.current.isEnabled("bili"),
+        if tokenRank(token) < tokenRank("flac"),
+           NativeSourceConfig.current.isEnabled("bili"),
            let stream = try? await bilibiliResolve(
             cleanName: cleanName, artists: keywordArtists,
             durationMS: durationMS) {

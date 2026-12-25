@@ -457,7 +457,8 @@ final class SodaPluginRegistry: ObservableObject {
     /// 快速报错就马上降档；哪档成功徽标就显示哪档，不冒充母带。
     func playbackURL(for song: Song, fresh: Bool = false) async -> (URL, String)? {
         if !fresh, let cached = playbackCache[song.id],
-           Date().timeIntervalSince(cached.2) < 1200 {
+           Date().timeIntervalSince(cached.2) < 1200,
+           cached.1 != "320k", cached.1 != "128k" {
             return (cached.0, cached.1)
         }
         if recentlyFailed(song.id) { return nil }
