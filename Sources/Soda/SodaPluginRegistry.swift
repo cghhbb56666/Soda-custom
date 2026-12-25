@@ -459,7 +459,7 @@ final class SodaPluginRegistry: ObservableObject {
         let level = order.first { declared.contains($0) } ?? "master"
         guard let value = try? await runtime.invoke(
             source: platform.id, capability: "playback.audio@1",
-            member: "getAudioSource", [item, .string(level)], timeout: 10) // build184: 与原生线竞速，不再独占切歌等待
+            member: "getAudioSource", [item, .string(level)], timeout: 20) // build185: 退回插件优先串行取流，母带线给足时间（184 竞速低档抢赢+每首多等）
         else { return nil }
         let text = value["url"]?.string ?? value["address"]?.string
             ?? value["audioUrl"]?.string ?? value["streamUrl"]?.string ?? value.string

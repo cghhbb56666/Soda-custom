@@ -644,43 +644,29 @@ struct NativeSourceProvider {
             return ResolvedStream(
                 url: local, source: "local", actualToken: token)
         }
-        // build184: 插件取流与 Soda 原生母带线并行竞速。
-        // 原来串行：插件最长等 20 秒才轮到原生线，聚合漫游
-        // 全是插件歌，切歌就卡在插件上。竞速按档位判胜：
-        // 达到所选档位（母带）先到先播；低档先到只暂存，
-        // 等 4 秒看另一条能不能给出更高档，低档不抢赢母带，
-        // 不降音质。两条都失败才走音源插件兜底。
+        // 插件歌曲先走插件取流（最高档优先，不降音质）；
+        // 拿不到再走 Soda 原生线跨平台兜底。
+        if song.handle.hasPrefix("plugin:"),
+           let plugin = await SodaPluginRegistry.shared.playbackURL(for: song, fresh: fresh) {
+            return ResolvedStream(url: plugin.0, source: "plugin",
+                                  actualToken: plugin.1)
+        }
         let target = Self.target(for: song)
         let cacheKey = Self.cacheKey(target: target, token: token, song: song)
-        func rank(_ value: String) -> Int {
-            switch value {
-            case "master": return 5
-            case "flac24bit": return 4
-            case "flac": return 3
-            case "320k": return 2
-            case "128k": return 1
-            default: return 0
-            }
-        }
         // Recovery after a mid-song drop must not reuse the same
         // address that just died (expired token / dead CDN node):
         // fresh skips the cache read and overwrites the entry.
-        // A cached address below the picked tier does not short-
-        // circuit the race: the plugin may still serve master.
-        if !fresh, let cached = await NativeSourceCache.shared.value(for: cacheKey),
-           rank(cached.actualToken) >= rank(token) {
+        if !fresh, let cached = await NativeSourceCache.shared.value(for: cacheKey) {
             return cached
         }
         // A deterministic refusal (no line carries it, preview
         // only at this tier) is remembered briefly so repeat
-        // taps and prefetch do not re-ask every upstream. It
-        // blocks only the native line, never the plugin.
-        let negative = fresh ? nil
-            : await NativeSourceCache.shared.negative(for: cacheKey)
-        let nativeAttempt: @Sendable () async throws -> ResolvedStream = {
-            if let negative {
-                throw Self.miss(negative, kind: .notFound)
-            }
+        // taps and prefetch do not re-ask every upstream.
+        if !fresh,
+           let negative = await NativeSourceCache.shared.negative(for: cacheKey) {
+            throw Self.miss(negative, kind: .notFound)
+        }
+        do {
             return try await ResolveGate.shared.run(
                 key: cacheKey + (fresh ? "|fresh" : "")
             ) {
@@ -709,91 +695,7 @@ struct NativeSourceProvider {
                 throw error
             }
             }
-        }
-        do {
-            guard song.handle.hasPrefix("plugin:") else {
-                return try await nativeAttempt()
-            }
-            enum Outcome: Sendable {
-                case stream(ResolvedStream)
-                case failed(String)
-                case graceExpired
-                case hardExpired
-            }
-            let wanted = rank(token)
-            return try await withThrowingTaskGroup(of: Outcome.self) { group in
-                group.addTask {
-                    if let plugin = await SodaPluginRegistry.shared
-                        .playbackURL(for: song, fresh: fresh) {
-                        return .stream(ResolvedStream(
-                            url: plugin.0, source: "plugin",
-                            actualToken: plugin.1))
-                    }
-                    return .failed("插件取流失败")
-                }
-                group.addTask {
-                    do { return .stream(try await nativeAttempt()) }
-                    catch { return .failed(error.localizedDescription) }
-                }
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    return .graceExpired
-                }
-                group.addTask {
-                    try? await Task.sleep(nanoseconds: 12_000_000_000)
-                    return .hardExpired
-                }
-                var held: ResolvedStream?
-                var failures = 0
-                var lastFailure = "解析失败"
-                for try await outcome in group {
-                    switch outcome {
-                    case .stream(let stream):
-                        if rank(stream.actualToken) >= wanted {
-                            group.cancelAll()
-                            return stream
-                        }
-                        if held == nil
-                            || rank(stream.actualToken)
-                                > rank(held!.actualToken) {
-                            held = stream
-                        }
-                        if failures >= 1 {
-                            // The other line already failed:
-                            // nothing better is coming.
-                            group.cancelAll()
-                            return held!
-                        }
-                    case .failed(let message):
-                        failures += 1
-                        lastFailure = message
-                        if let held {
-                            group.cancelAll()
-                            return held
-                        }
-                        if failures >= 2 {
-                            group.cancelAll()
-                            throw Self.miss(lastFailure)
-                        }
-                    case .graceExpired:
-                        if let held {
-                            group.cancelAll()
-                            return held
-                        }
-                    case .hardExpired:
-                        group.cancelAll()
-                        if let held { return held }
-                        throw Self.miss("解析超时，换条线路试试",
-                                        kind: .timeout)
-                    }
-                }
-                if let held { return held }
-                throw Self.miss(lastFailure)
-            }
         } catch {
-            if error is CancellationError, Task.isCancelled {
-                throw CancellationError()
-            }
             // 平台插件 + Soda 原生线都拿不到：音源插件（如映匣）兜底解析，
             // 还拿不到才把原来的失败抛出去。
             if let source = await SodaPluginRegistry.shared.audioSourceURL(for: song) {
