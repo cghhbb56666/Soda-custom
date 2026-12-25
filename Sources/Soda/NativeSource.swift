@@ -770,16 +770,28 @@ struct NativeSourceProvider {
         var contentID: String? = nil
     }
 
+    /// build187: 插件歌 handle 是 plugin:<平台>:<原始id>，回落
+    /// 原生线时必须剥掉前缀。以前把整串当 track_id/songmid 问
+    /// 原生线，汽水 seo 线只会回试听/跨平台慢兜底，卡 0:00
+    /// 还一路降档（2026-12-25 build186 实测）。
+    static func rawHandle(_ song: Song) -> String {
+        guard song.handle.hasPrefix("plugin:") else { return song.handle }
+        let parts = song.handle.split(
+            separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+        return parts.count == 3 ? String(parts[2]) : song.handle
+    }
+
     private static func target(for song: Song) -> Target {
+        let handle = rawHandle(song)
         switch song.platform {
-        case .qq: return Target(line: .tx, id: song.handle, mediaMid: song.mediaMid, numericID: song.numericID)
-        case .kugou: return Target(line: .kg, id: song.handle.uppercased(), mediaMid: nil, numericID: nil)
-        case .qishui: return Target(line: .qs, id: song.handle, mediaMid: nil, numericID: nil)
-        case .bodian: return Target(line: .bd, id: song.handle, mediaMid: nil, numericID: nil)
-        case .kuwo: return Target(line: .kw, id: song.handle, mediaMid: nil, numericID: nil)
-        case .migu: return Target(line: .mg, id: song.handle, mediaMid: nil, numericID: nil, contentID: song.contentID)
+        case .qq: return Target(line: .tx, id: handle, mediaMid: song.mediaMid, numericID: song.numericID)
+        case .kugou: return Target(line: .kg, id: handle.uppercased(), mediaMid: nil, numericID: nil)
+        case .qishui: return Target(line: .qs, id: handle, mediaMid: nil, numericID: nil)
+        case .bodian: return Target(line: .bd, id: handle, mediaMid: nil, numericID: nil)
+        case .kuwo: return Target(line: .kw, id: handle, mediaMid: nil, numericID: nil)
+        case .migu: return Target(line: .mg, id: handle, mediaMid: nil, numericID: nil, contentID: song.contentID)
         case .spotify, .youtube: return Target(line: nil, id: nil, mediaMid: nil, numericID: nil)
-        case .netease: return Target(line: .wy, id: song.handle, mediaMid: nil, numericID: nil)
+        case .netease: return Target(line: .wy, id: handle, mediaMid: nil, numericID: nil)
         case .local: return Target(line: nil, id: nil, mediaMid: nil, numericID: nil)
         }
     }
@@ -816,12 +828,15 @@ struct NativeSourceProvider {
         // The track's own handle is excluded from the search
         // so the race never duplicates the native request.
         if !nativeOnly, !name.isEmpty, config.isEnabled("cross") {
-            return try await raceFirst([
+            // build187: 按实际档位判胜，不再先到先得。汽水原生
+            // 线只有高音质、回得快，以前会抢赢跨平台母带线，
+            // 徽标直接掉档。低档先到暂存等母带，母带先到立即播。
+            return try await raceBestTier([
                 native,
                 { try await crossResolve(
                     name: name, artist: artist, durationMS: durationMS,
                     token: token, excludeLine: line, excludeHandle: id) },
-            ])
+            ], wantedToken: token)
         }
         return try await native()
     }
@@ -1013,6 +1028,86 @@ struct NativeSourceProvider {
                 }
             }
             throw lastError
+        }
+    }
+
+    /// build187: 两条线都按所选档位问、实际档位可能不同
+    /// （汽水原生封顶高音质，跨平台能给母带）。达到所选档位
+    /// 先到先播；低档先到暂存，最多等 3 秒看另一条能不能
+    /// 给更高档，另一条失败立刻放行暂存的。不降音质。
+    private static func raceBestTier(
+        _ attempts: [Attempt], wantedToken: String
+    ) async throws -> ResolvedStream {
+        guard !attempts.isEmpty else { throw miss("没有可用的解析线路") }
+        let wanted = tokenRank(wantedToken)
+        return try await withThrowingTaskGroup(
+            of: (Int, Result<ResolvedStream, Error>).self
+        ) { group in
+            for (index, attempt) in attempts.enumerated() {
+                group.addTask {
+                    do { return (index, .success(try await attempt())) }
+                    catch { return (index, .failure(error)) }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                return (-1, .failure(CancellationError()))
+            }
+            var held: ResolvedStream?
+            var deadlinePassed = false
+            var pending = attempts.count
+            var lastError: Error = miss("解析失败")
+            while pending > 0 {
+                guard let (index, result) = try await group.next()
+                else { break }
+                if index < 0 {
+                    deadlinePassed = true
+                    if let held { group.cancelAll(); return held }
+                    continue
+                }
+                pending -= 1
+                switch result {
+                case .success(let stream):
+                    if tokenRank(stream.actualToken) >= wanted {
+                        group.cancelAll()
+                        return stream
+                    }
+                    if held == nil
+                        || tokenRank(stream.actualToken)
+                            > tokenRank(held!.actualToken) {
+                        held = stream
+                    }
+                    if pending == 0 || deadlinePassed {
+                        group.cancelAll()
+                        return held!
+                    }
+                case .failure(let error):
+                    if error is CancellationError, Task.isCancelled {
+                        group.cancelAll()
+                        throw CancellationError()
+                    }
+                    lastError = error
+                    if let held, pending == 0 {
+                        group.cancelAll()
+                        return held
+                    }
+                }
+            }
+            if let held { return held }
+            throw lastError
+        }
+    }
+
+    /// build187: 插件给的地址也要验活（原生线一直有 verified，
+    /// 插件直链以前不验）。死地址/403/试听片段在解析阶段就
+    /// 拦下换线，不进播放器卡 0:00 再靠降档阶梯救。
+    static func verifyStream(_ url: URL, durationMS: Int) async -> Bool {
+        do {
+            _ = try await verified(
+                url, expectedDurationMS: durationMS)
+            return true
+        } catch {
+            return false
         }
     }
 

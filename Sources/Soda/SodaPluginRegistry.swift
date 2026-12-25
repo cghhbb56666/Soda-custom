@@ -472,7 +472,13 @@ final class SodaPluginRegistry: ObservableObject {
             .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
         let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                      "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
-        var levels = order.filter { declared.contains($0) }
+        // build187: 只问无损以上。插件高音质/标准档不抢在
+        // 原生+跨平台母带线前面（不降音质）；无损也拿不到
+        // 就交回原生线同档兜底。
+        var levels = order.filter {
+            declared.contains($0)
+                && !["high", "320k", "standard", "128k"].contains($0)
+        }
         if levels.isEmpty { levels = ["master"] }
         let deadline = Date().addingTimeInterval(24)
         for (index, level) in levels.enumerated() {
@@ -499,6 +505,14 @@ final class SodaPluginRegistry: ObservableObject {
             case "high", "320k", "higher": token = "320k"
             default: token = "128k"
             }
+            // build187: 地址先验活再进播放器。死地址以前直接
+            // 播、卡 0:00 转圈，恢复阶梯一路降到标准
+            // （2026-12-25 build186 汽水实测）。验活不过就
+            // 当插件失败，交原生+跨平台母带线同档兜底。
+            guard token != "320k", token != "128k",
+                  await NativeSourceProvider.verifyStream(
+                    url, durationMS: song.durationMS)
+            else { continue }
             playbackCache[song.id] = (url, token, Date())
             playbackFailures[song.id] = nil
             return (url, token)
@@ -518,9 +532,7 @@ final class SodaPluginRegistry: ObservableObject {
             _ = platformID
             rawID = item["id"]?.string ?? ""
         } else {
-            rawID = song.handle.hasPrefix("plugin:")
-                ? String(song.handle.split(separator: ":").last ?? "")
-                : song.handle
+            rawID = NativeSourceProvider.rawHandle(song)
         }
         let item = JSONValue.object([
             "id": .string(rawID),
@@ -545,7 +557,10 @@ final class SodaPluginRegistry: ObservableObject {
                 .value("playback.audio@1", "qualities")?.array ?? []).compactMap(\.string)
             let order = ["master", "atmos_plus", "atmos", "hires", "lossless",
                          "flac24bit", "flac", "exhigh", "high", "320k", "standard", "128k"]
-            var levels = order.filter { declared.contains($0) }
+            var levels = order.filter {
+                declared.contains($0)
+                    && !["high", "320k", "standard", "128k"].contains($0)
+            }
             if levels.isEmpty { levels = ["lossless"] }
             // build186: 最高档失败同插件降档再试，总预算 12 秒。
             let deadline = Date().addingTimeInterval(12)
@@ -570,6 +585,10 @@ final class SodaPluginRegistry: ObservableObject {
                 case "high", "320k", "higher": token = "320k"
                 default: token = "128k"
                 }
+                guard token != "320k", token != "128k",
+                      await NativeSourceProvider.verifyStream(
+                        url, durationMS: song.durationMS)
+                else { continue }
                 playbackFailures["src|" + song.id] = nil
                 return (url, token)
             }

@@ -26,14 +26,10 @@ enum SmartAudioEngine {
     /// them only repeats the same failing requests. One
     /// lossless-group attempt, then 320k, then 128k.
     static func fallbackLadder(from picked: Quality) -> [Quality] {
-        switch picked {
-        case .master, .hires, .lossless:
-            return [picked, .high, .standard]
-        case .high:
-            return [.high, .standard]
-        case .standard:
-            return [.standard]
-        }
+        // build187: 不降音质（用户定死）。起播失败只在所选
+        // 档位 fresh 重试 + 跨平台同档兜底，救不回来静默
+        // 跳下一首，不再一路降到标准卡 0:00。
+        [picked]
     }
 
     /// The tier to use on recovery attempt `attempt` (1-based).
@@ -46,9 +42,8 @@ enum SmartAudioEngine {
         // to 320k — stepping master -> Hi-Res -> lossless
         // re-asks for the same stream three times while the
         // song sits silent — and the third drops to 128k.
-        let ladder = fallbackLadder(from: picked)
-        let step = max(attempt - 1, 0)
-        return ladder[min(step, ladder.count - 1)]
+        _ = attempt
+        return picked
     }
 
     /// Forward buffer target in seconds. Lossless tiers get a

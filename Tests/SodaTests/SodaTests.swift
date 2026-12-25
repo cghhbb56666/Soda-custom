@@ -242,36 +242,36 @@ final class SmartAudioEngineTests: XCTestCase {
         XCTAssertEqual(
             SmartAudioEngine.qualityLadder(from: .standard), [.standard])
     }
-    func testRecoveryStepsDownAfterFirstAttempt() {
+    func testRecoveryNeverDowngrades() {
+        // build187: recovery stays at the picked tier; a song
+        // that cannot play at that tier is skipped, not
+        // downgraded to standard.
         XCTAssertEqual(
             SmartAudioEngine.recoveryQuality(picked: .master, attempt: 1),
             .master)
-        // Second recovery jumps to 320k; third to 128k.
         XCTAssertEqual(
             SmartAudioEngine.recoveryQuality(picked: .master, attempt: 2),
-            .high)
+            .master)
         XCTAssertEqual(
             SmartAudioEngine.recoveryQuality(picked: .master, attempt: 3),
-            .standard)
+            .master)
         XCTAssertEqual(
             SmartAudioEngine.recoveryQuality(picked: .high, attempt: 9),
-            .standard)
+            .high)
     }
-    func testFallbackLadderDeduplicatesLosslessGroup() {
-        // Master / Hi-Res / lossless ask for the same stream:
-        // one attempt, then 320k, then 128k.
+    func testFallbackLadderStaysAtPickedTier() {
         XCTAssertEqual(
             SmartAudioEngine.fallbackLadder(from: .master),
-            [.master, .high, .standard])
+            [.master])
         XCTAssertEqual(
             SmartAudioEngine.fallbackLadder(from: .hires),
-            [.hires, .high, .standard])
+            [.hires])
         XCTAssertEqual(
             SmartAudioEngine.fallbackLadder(from: .lossless),
-            [.lossless, .high, .standard])
+            [.lossless])
         XCTAssertEqual(
             SmartAudioEngine.fallbackLadder(from: .high),
-            [.high, .standard])
+            [.high])
         XCTAssertEqual(
             SmartAudioEngine.fallbackLadder(from: .standard),
             [.standard])
